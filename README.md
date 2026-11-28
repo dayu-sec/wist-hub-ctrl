@@ -2,7 +2,8 @@
 
 `warp-hub` 套件的**控制面**：把 CI 产出的镜像从 ghcr 分发到一个或多个云 registry。
 
-> 设计稿：[`wist-design/doc/design/foundation/artifact-and-image-distribution.md`](https://github.com/dayu-sec/wist-design/blob/main/doc/design/foundation/artifact-and-image-distribution.md)（需求、多云端差异、账本、分期）。
+> 需求与方案：[`docs/artifact-and-image-distribution.md`](docs/artifact-and-image-distribution.md)
+> （问题、目标、多云差异、账本、分期、实现现状）。
 > 触发背景：2026-11-28 发版时 `wist-field-api:v0.8.0-alpha` 的 CI→TCR 推送两次卡死
 > （构建 2 分钟完成、`pushing layers` 之后 28 分钟零进展）。CI 独占这条通道，失败只能整轮重跑。
 
