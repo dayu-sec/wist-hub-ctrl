@@ -7,8 +7,15 @@
 //! - manifest 一次读进内存（index / manifest 都是 KB 级）；
 //! - blob **流式**转发：源 `GET blob` 的字节流直接喂给目标 `PATCH upload`；
 //! - tag 只在所有 blob 到位后才 `PUT manifest`（由 [`crate::sync`] 保证顺序）。
+//!
+//! 认证：`/v2/` 回 401 + `WWW-Authenticate: Bearer realm=…,service=…` 的 registry
+//! （ghcr、Harbor / TCR 都是）要走 **token 交换**：用 Basic 凭据去 realm 换一个带
+//! `scope=repository:<repo>:<actions>` 的短期 token。直接发 Basic 是 401，不是凭据错。
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::Stream;
@@ -20,6 +27,9 @@ application/vnd.docker.distribution.manifest.list.v2+json,\
 application/vnd.oci.image.manifest.v1+json,\
 application/vnd.docker.distribution.manifest.v2+json";
 
+/// token 的缓存上限：低于它就用服务端给的 `expires_in`（减 30s 余量）。
+const TOKEN_MAX_TTL: Duration = Duration::from_secs(600);
+
 #[derive(Debug)]
 pub enum OciError {
     Http(reqwest::Error),
@@ -29,7 +39,7 @@ pub enum OciError {
         path: String,
         body: String,
     },
-    /// 响应形状不认识（缺 digest、缺 Location 等）。
+    /// 响应形状不认识（缺 digest、缺 Location、401 但没有 Bearer 挑战等）。
     Shape(String),
 }
 
@@ -53,6 +63,14 @@ impl From<reqwest::Error> for OciError {
     }
 }
 
+impl OciError {
+    /// 传输层超时（源读流卡住 / 目标写卡住）：重试值得，别当成鉴权或数据错。
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Http(err) if err.is_timeout())
+    }
+}
+
+/// 配置里的凭据：`Basic` 用于 token 交换；`Bearer` 是直接可用的静态 token（少见）。
 #[derive(Debug, Clone)]
 pub enum Auth {
     Basic { username: String, password: String },
@@ -60,10 +78,24 @@ pub enum Auth {
 }
 
 #[derive(Debug, Clone)]
-pub struct Manifest {
-    pub digest: String,
-    pub media_type: String,
-    pub body: Vec<u8>,
+struct CachedToken {
+    token: String,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct AuthState {
+    /// `/v2/` 直接给了 200：这个 registry 认 Basic，不必换 token。
+    basic_ok: bool,
+    /// `(repo, actions)` → token。
+    tokens: HashMap<(String, String), CachedToken>,
+}
+
+#[derive(Debug, Clone)]
+enum AuthHeader {
+    None,
+    Basic,
+    Bearer(String),
 }
 
 pub struct Registry {
@@ -71,7 +103,15 @@ pub struct Registry {
     root: String,
     host: String,
     auth: Option<Auth>,
+    state: Mutex<AuthState>,
     http: reqwest::Client,
+}
+
+#[derive(Debug, Clone)]
+pub struct Manifest {
+    pub digest: String,
+    pub media_type: String,
+    pub body: Vec<u8>,
 }
 
 impl Registry {
@@ -98,8 +138,10 @@ impl Registry {
             .user_agent(format!("warp-hub-ctrl/{}", env!("CARGO_PKG_VERSION")))
             .danger_accept_invalid_certs(insecure)
             // 卡死的直接对策（2026-11-28 事故）：连接与读都设上限，不无限等。
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(std::time::Duration::from_secs(60));
+            // 读上限放到 5 分钟：跨境拉 30 MB 层时 60s 会把「慢但没死」当成故障
+            // （2026-11-28 实测：ghcr 读流 60s 超时 → 上传请求整体失败）。
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(300));
         if let Some(path) = ca_file {
             let pem = std::fs::read(path)
                 .map_err(|err| anyhow::anyhow!("read ca_file {}: {err}", path.display()))?;
@@ -111,6 +153,7 @@ impl Registry {
             root,
             host: bare_host,
             auth,
+            state: Mutex::new(AuthState::default()),
             http: builder.build()?,
         })
     }
@@ -119,26 +162,28 @@ impl Registry {
         &self.host
     }
 
-    /// `GET /v2/`：鉴权与可达性。
+    /// `GET /v2/`：鉴权与可达性（会走完整的 token 交换）。
     pub async fn ping(&self) -> Result<(), OciError> {
+        let path = "/v2/";
         let response = self
-            .apply(self.http.get(format!("{}/v2/", self.root)))
-            .send()
+            .send("", "pull", || self.http.get(format!("{}{path}", self.root)))
             .await?;
         let status = response.status();
         if status.is_success() {
             Ok(())
         } else {
-            Err(self.status_error(status, "/v2/", response).await)
+            Err(self.status_error(status, path, response).await)
         }
     }
 
     pub async fn manifest(&self, repo: &str, reference: &str) -> Result<Manifest, OciError> {
         let path = format!("/v2/{repo}/manifests/{reference}");
         let response = self
-            .apply(self.http.get(format!("{}{path}", self.root)))
-            .header(reqwest::header::ACCEPT, MANIFEST_ACCEPT)
-            .send()
+            .send(repo, "pull", || {
+                self.http
+                    .get(format!("{}{path}", self.root))
+                    .header(reqwest::header::ACCEPT, MANIFEST_ACCEPT)
+            })
             .await?;
         let status = response.status();
         if !status.is_success() {
@@ -173,8 +218,9 @@ impl Registry {
     pub async fn blob_exists(&self, repo: &str, digest: &str) -> Result<bool, OciError> {
         let path = format!("/v2/{repo}/blobs/{digest}");
         let response = self
-            .apply(self.http.head(format!("{}{path}", self.root)))
-            .send()
+            .send(repo, "pull", || {
+                self.http.head(format!("{}{path}", self.root))
+            })
             .await?;
         match response.status() {
             status if status.is_success() => Ok(true),
@@ -191,8 +237,9 @@ impl Registry {
     ) -> Result<impl Stream<Item = Result<Bytes, reqwest::Error>> + use<>, OciError> {
         let path = format!("/v2/{repo}/blobs/{digest}");
         let response = self
-            .apply(self.http.get(format!("{}{path}", self.root)))
-            .send()
+            .send(repo, "pull", || {
+                self.http.get(format!("{}{path}", self.root))
+            })
             .await?;
         let status = response.status();
         if !status.is_success() {
@@ -211,9 +258,11 @@ impl Registry {
     {
         let path = format!("/v2/{repo}/blobs/uploads/");
         let response = self
-            .apply(self.http.post(format!("{}{path}", self.root)))
-            .header(reqwest::header::CONTENT_LENGTH, 0)
-            .send()
+            .send(repo, "pull,push", || {
+                self.http
+                    .post(format!("{}{path}", self.root))
+                    .header(reqwest::header::CONTENT_LENGTH, 0)
+            })
             .await?;
         let status = response.status();
         if !status.is_success() {
@@ -221,10 +270,16 @@ impl Registry {
         }
         let location = self.location(response, &path)?;
 
+        // PATCH 是流：token 必须在起流前就拿好（401 时无法重放流）。
+        let auth = self.authorize(repo, "pull,push").await?;
         let response = self
-            .apply(self.http.patch(self.absolute(&location)))
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(reqwest::Body::wrap_stream(stream))
+            .attach(
+                self.http
+                    .patch(self.absolute(&location))
+                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                    .body(reqwest::Body::wrap_stream(stream)),
+                &auth,
+            )
             .send()
             .await?;
         let status = response.status();
@@ -234,15 +289,17 @@ impl Registry {
         let location = self.location(response, &location)?;
 
         let separator = if location.contains('?') { '&' } else { '?' };
-        let path = format!("{location}{separator}digest={digest}");
+        let put_path = format!("{location}{separator}digest={digest}");
         let response = self
-            .apply(self.http.put(self.absolute(&path)))
-            .header(reqwest::header::CONTENT_LENGTH, 0)
-            .send()
+            .send(repo, "pull,push", || {
+                self.http
+                    .put(self.absolute(&put_path))
+                    .header(reqwest::header::CONTENT_LENGTH, 0)
+            })
             .await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(self.status_error(status, &path, response).await);
+            return Err(self.status_error(status, &put_path, response).await);
         }
         Ok(())
     }
@@ -258,10 +315,12 @@ impl Registry {
     ) -> Result<String, OciError> {
         let path = format!("/v2/{repo}/manifests/{reference}");
         let response = self
-            .apply(self.http.put(format!("{}{path}", self.root)))
-            .header(reqwest::header::CONTENT_TYPE, media_type)
-            .body(body.to_vec())
-            .send()
+            .send(repo, "pull,push", || {
+                self.http
+                    .put(format!("{}{path}", self.root))
+                    .header(reqwest::header::CONTENT_TYPE, media_type)
+                    .body(body.to_vec())
+            })
             .await?;
         let status = response.status();
         if !status.is_success() {
@@ -276,15 +335,158 @@ impl Registry {
         Ok(digest)
     }
 
-    fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    // ── 认证 ─────────────────────────────────────────────────────────────
+
+    /// 发一个**无请求体**的请求；Bearer token 过期（401）时清缓存重试一次。
+    async fn send(
+        &self,
+        repo: &str,
+        actions: &str,
+        make: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, OciError> {
+        let auth = self.authorize(repo, actions).await?;
+        let response = self.attach(make(), &auth).send().await?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            && matches!(auth, AuthHeader::Bearer(_))
+        {
+            // token 可能刚好过期：清掉重换一次再打。
+            self.forget(repo, actions);
+            let auth = self.authorize(repo, actions).await?;
+            return Ok(self.attach(make(), &auth).send().await?);
+        }
+        Ok(response)
+    }
+
+    /// 拿到本次请求该用的认证头（必要时做 token 交换并缓存）。
+    async fn authorize(&self, repo: &str, actions: &str) -> Result<AuthHeader, OciError> {
+        let Some(config) = self.auth.as_ref() else {
+            return Ok(AuthHeader::None);
+        };
+        if let Auth::Bearer(token) = config {
+            return Ok(AuthHeader::Bearer(token.clone()));
+        }
+        let key = (repo.to_string(), actions.to_string());
+        {
+            let state = self.state.lock().expect("auth state poisoned");
+            if state.basic_ok {
+                return Ok(AuthHeader::Basic);
+            }
+            if let Some(cached) = state.tokens.get(&key) {
+                if cached.expires_at > Instant::now() {
+                    return Ok(AuthHeader::Bearer(cached.token.clone()));
+                }
+            }
+        }
+        let Some((realm, service)) = self.challenge().await? else {
+            // `/v2/` 直接 200：Basic 就够。
+            return Ok(AuthHeader::Basic);
+        };
+        let token = self.fetch_token(&realm, &service, repo, actions).await?;
+        Ok(AuthHeader::Bearer(token))
+    }
+
+    /// `GET /v2/`：200 = Basic 可用；401 = 解析 `WWW-Authenticate: Bearer`。
+    async fn challenge(&self) -> Result<Option<(String, String)>, OciError> {
+        let path = "/v2/";
+        let response = self
+            .attach_with_basic(self.http.get(format!("{}{path}", self.root)))
+            .send()
+            .await?;
+        if response.status().is_success() {
+            self.state.lock().expect("auth state poisoned").basic_ok = true;
+            return Ok(None);
+        }
+        if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Err(self.status_error(response.status(), path, response).await);
+        }
+        let header = response
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let realm = quoted_field(&header, "realm")
+            .ok_or_else(|| OciError::Shape(format!("401 without realm: {header}")))?;
+        let service = quoted_field(&header, "service").unwrap_or_default();
+        Ok(Some((realm, service)))
+    }
+
+    /// 去 realm 换 token（带 Basic 凭据），写缓存。
+    async fn fetch_token(
+        &self,
+        realm: &str,
+        service: &str,
+        repo: &str,
+        actions: &str,
+    ) -> Result<String, OciError> {
+        let separator = if realm.contains('?') { '&' } else { '?' };
+        let url = if service.is_empty() {
+            format!("{realm}{separator}scope=repository:{repo}:{actions}")
+        } else {
+            format!("{realm}{separator}service={service}&scope=repository:{repo}:{actions}")
+        };
+        let response = self.attach_with_basic(self.http.get(&url)).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.status_error(status, &url, response).await);
+        }
+        let value: serde_json::Value = response.json().await?;
+        let token = value
+            .get("token")
+            .or_else(|| value.get("access_token"))
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| OciError::Shape("token response has no token".to_string()))?
+            .to_string();
+        let ttl = value
+            .get("expires_in")
+            .and_then(|value| value.as_u64())
+            .map(|seconds| Duration::from_secs(seconds.saturating_sub(30).max(30)))
+            .unwrap_or(TOKEN_MAX_TTL)
+            .min(TOKEN_MAX_TTL);
+        self.state
+            .lock()
+            .expect("auth state poisoned")
+            .tokens
+            .insert(
+                (repo.to_string(), actions.to_string()),
+                CachedToken {
+                    token: token.clone(),
+                    expires_at: Instant::now() + ttl,
+                },
+            );
+        Ok(token)
+    }
+
+    fn forget(&self, repo: &str, actions: &str) {
+        self.state
+            .lock()
+            .expect("auth state poisoned")
+            .tokens
+            .remove(&(repo.to_string(), actions.to_string()));
+    }
+
+    fn attach(
+        &self,
+        request: reqwest::RequestBuilder,
+        auth: &AuthHeader,
+    ) -> reqwest::RequestBuilder {
+        match auth {
+            AuthHeader::None => request,
+            AuthHeader::Basic => self.attach_with_basic(request),
+            AuthHeader::Bearer(token) => request.bearer_auth(token),
+        }
+    }
+
+    fn attach_with_basic(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match &self.auth {
             Some(Auth::Basic { username, password }) => {
                 request.basic_auth(username, Some(password))
             }
-            Some(Auth::Bearer(token)) => request.bearer_auth(token),
-            None => request,
+            _ => request,
         }
     }
+
+    // ── URL / 错误 ───────────────────────────────────────────────────────
 
     /// `Location` 可能是相对路径（`/v2/...`），也可能是绝对 URL。
     fn location(&self, response: reqwest::Response, path: &str) -> Result<String, OciError> {
@@ -326,6 +528,15 @@ impl Registry {
     }
 }
 
+/// 从 `Bearer realm="…",service="…",scope="…"` 里取一个带引号的字段。
+fn quoted_field(header: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let start = header.find(&needle)? + needle.len();
+    let rest = &header[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
 fn ensure_leading_slash(value: &str) -> String {
     if value.starts_with('/') {
         value.to_string()
@@ -350,6 +561,20 @@ mod tests {
         assert_eq!(
             sha256_digest(b""),
             "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn challenge_fields_are_parsed() {
+        let header = r#"Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:dayu-sec/x:pull""#;
+        assert_eq!(
+            quoted_field(header, "realm").as_deref(),
+            Some("https://ghcr.io/token")
+        );
+        assert_eq!(quoted_field(header, "service").as_deref(), Some("ghcr.io"));
+        assert_eq!(
+            quoted_field(header, "scope"),
+            Some("repository:dayu-sec/x:pull".to_string())
         );
     }
 

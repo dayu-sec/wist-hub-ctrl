@@ -572,7 +572,10 @@ async fn upload_with_retry(
         match target.upload_blob(repo, digest, stream).await {
             Ok(()) => return Ok(()),
             Err(err) => {
-                log::warn!("blob {digest} attempt {attempt} failed: {err}");
+                log::warn!(
+                    "blob {digest} attempt {attempt} failed (timeout={}): {err}",
+                    err.is_timeout()
+                );
                 last = Some(err);
                 backoff(attempt).await;
             }
