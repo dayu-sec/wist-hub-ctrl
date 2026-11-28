@@ -18,6 +18,7 @@ use axum::routing::any;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use orion_variate::vars::EnvDict;
 use warp_hub_ctrl::config::Config;
 use warp_hub_ctrl::ledger::MemoryLedger;
 use warp_hub_ctrl::oci::sha256_digest;
@@ -375,8 +376,9 @@ fn seed_source(store: &Store, tag: &str, marker: &str) -> Fixture {
 }
 
 fn config_for(source: &str, target: &str) -> Config {
-    Config::parse(&format!(
-        r#"
+    Config::parse_with(
+        &format!(
+            r#"
 [server]
 listen_addr = "127.0.0.1:0"
 token = "test-token"
@@ -391,7 +393,9 @@ name = "tcr"
 registry = "{target}"
 namespace = "cloud"
 "#
-    ))
+        ),
+        &EnvDict::new(),
+    )
     .expect("config")
 }
 
@@ -628,7 +632,7 @@ async fn plan_counts_missing_layers_without_writing_anything() {
 /// 管理面：没有令牌不给数据，令牌错了 401。
 #[tokio::test]
 async fn management_api_requires_the_admin_token() {
-    let source = Config::parse(
+    let source = Config::parse_with(
         r#"
 [server]
 token = "s3cret"
@@ -638,6 +642,7 @@ name = "tcr"
 registry = "example.invalid"
 namespace = "cloud"
 "#,
+        &EnvDict::new(),
     )
     .expect("config");
     let state = warp_hub_ctrl::http::AppState {

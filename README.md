@@ -52,8 +52,38 @@ warp-hub-ctrl serve
 ## 配置口径（三条）
 
 1. **源是白名单**：只有 `[[sources]]` 里登记过的组件能分发。
-2. **凭据只从环境/密钥文件来**：配置里写 `${VAR}`，加载期展开；变量缺失直接报错并点名。
+2. **凭据只从密钥文件/环境来**：与 `wist-evidence` / `wist-center` 同一套口径；
+   变量缺失在加载期直接报错并点名（不会静默成空串）。
 3. **目标命名空间显式**：`namespace` + 源仓最后一段（`dayu-sec/wist-field-api` → `cloud/wist-field-api`）。
+
+## 密钥：`sec-value.yml`（与其它服务同一套）
+
+配置里写 `${SEC_XXX}`；加载顺序：
+
+1. `WARP_HUB_SEC_FILE` 指向的 YAML；没配时走 orion 的默认落点 `~/.galaxy/sec_value.yml`；
+2. 进程环境变量**覆盖**文件里的同名键；
+3. 展开后仍含 `${...}` → 启动失败并列出变量名（fail-closed）。
+
+密钥文件的键会被规范化成 `SEC_` 前缀 + 全大写，所以下面两种写法等价：
+
+```yaml
+# /etc/warp-hub/sec-value.yml（0600）
+SEC_WARP_HUB_DB_URL: postgres://warp_hub:...@pg:5432/warp_hub
+SEC_WARP_HUB_ADMIN_TOKEN: change-me
+SEC_TCR_USERNAME: "100000000001"
+SEC_TCR_PASSWORD: "..."
+SEC_GITHUB_TOKEN: "ghp_..."      # 私有镜源的 read:packages
+```
+
+```yaml
+# 也可以写成小写/不带前缀
+warp_hub_admin_token: change-me
+tcr_username: "100000000001"
+tcr_password: "..."
+```
+
+> 不要把这些值写进 `warp-hub-ctrl.toml`、`.env.example` 或任何入库文件；
+> 栈里由 `gops` 把 `sec-value.yml` 挂到 `/etc/warp-hub/`（镜像里已设 `WARP_HUB_SEC_FILE`）。
 
 ## 可靠性（为什么不会"卡 28 分钟"）
 

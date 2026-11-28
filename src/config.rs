@@ -3,13 +3,21 @@
 //! 三条纪律（与设计稿 §4/§9 对应）：
 //!
 //! 1. **源是白名单**：只有 `[[sources]]` 里登记过的组件能被分发，传别的直接 400；
-//! 2. **凭据只从环境/密钥文件来**：配置里写 `${VAR}`，加载期展开；变量缺失直接报错
-//!    （空凭据导致的 401 比「变量名拼错」难查得多）；
+//! 2. **凭据只从密钥文件/环境来**：与 `wist-evidence` / `wist-center` 同一套口径 ——
+//!    `${SEC_XXX}` 先查 `WARP_HUB_SEC_FILE` 指向的 YAML（缺省 `~/.galaxy/sec_value.yml`），
+//!    再用进程环境变量覆盖；展开后仍含占位符就报错（fail-closed，绝不把 `${...}` 当字面值用）；
 //! 3. **目标命名空间显式**：`namespace` + 源仓库的最后一段（`dayu-sec/wist-field-api`
 //!    → `<namespace>/wist-field-api`），不靠猜前缀。
 
 use std::collections::BTreeSet;
 use std::path::Path;
+
+use orion_sec::sec::NoSecConv;
+use orion_sec::{SecFileFmt, load_sec_dict, load_secfile_by};
+use orion_variate::vars::{EnvChecker, EnvDict, EnvEvaluable, ValueType};
+
+/// 密钥文件路径的环境变量名（与 `WIST_EVIDENCE_SEC_FILE` 同一个用法）。
+const SEC_FILE_ENV: &str = "WARP_HUB_SEC_FILE";
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Config {
@@ -125,15 +133,23 @@ impl Target {
 }
 
 impl Config {
-    /// 读文件 + 展开 `${VAR}` + 解析。
+    /// 读文件 + 从密钥文件/环境展开 `${...}` + 解析。
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let raw = std::fs::read_to_string(path)
             .map_err(|err| anyhow::anyhow!("read config {}: {err}", path.display()))?;
-        Self::parse(&raw)
+        let dict = secret_dict()?;
+        Self::parse_with(&raw, &dict)
     }
 
-    pub fn parse(raw: &str) -> anyhow::Result<Self> {
-        let expanded = expand_env(raw)?;
+    /// 用给定字典展开并解析（测试，以及「配置内容来自别处」的场景）。
+    pub fn parse_with(raw: &str, dict: &EnvDict) -> anyhow::Result<Self> {
+        let expanded: String = raw.to_string().env_eval(dict);
+        if expanded.needs_env_eval() {
+            anyhow::bail!(
+                "unresolved variable(s) in config: {}",
+                expanded.list_env_vars().join(", ")
+            );
+        }
         let config: Config =
             toml::from_str(&expanded).map_err(|err| anyhow::anyhow!("parse config: {err}"))?;
         config.validate()?;
@@ -180,32 +196,36 @@ impl Config {
     }
 }
 
-/// 把 `${VAR}` 换成环境变量；未定义就报错并点名。
+/// 密钥字典：先读密钥文件，再用进程环境变量覆盖（环境优先，与 evidence 同口径）。
 ///
-/// 不做 `$${}` 转义：配置里没有需要字面 `${` 的地方，少一个可选项少一种配置事故。
-pub fn expand_env(input: &str) -> anyhow::Result<String> {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find('}') else {
-            anyhow::bail!(
-                "unterminated ${{…}} near: {}",
-                &rest[start..start + 20.min(rest.len())]
-            );
-        };
-        let name = &after[..end];
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            anyhow::bail!("invalid environment variable name: ${{{name}}}");
-        }
-        let value = std::env::var(name)
-            .map_err(|_| anyhow::anyhow!("environment variable {name} is not set"))?;
-        out.push_str(&value);
-        rest = &after[end + 1..];
+/// 没配 `WARP_HUB_SEC_FILE` 时走 orion 的默认落点（`~/.galaxy/sec_value.yml`）；
+/// 本机没有这个文件也能跑（只用到环境变量时），但**绝不会静默把凭据当空串**：
+/// 展开阶段发现变量未定义会直接失败并点名。
+fn secret_dict() -> anyhow::Result<EnvDict> {
+    let mut dict = match std::env::var_os(SEC_FILE_ENV).filter(|path| !path.is_empty()) {
+        Some(path) => load_sec_file(Path::new(&path))?,
+        None => load_sec_dict().unwrap_or_default(),
+    };
+    for (key, value) in std::env::vars() {
+        dict.insert(key, ValueType::from(value.as_str()));
     }
-    out.push_str(rest);
-    Ok(out)
+    Ok(dict)
+}
+
+fn load_sec_file(path: &Path) -> anyhow::Result<EnvDict> {
+    if !path.exists() {
+        anyhow::bail!(
+            "secrets file not found: {} ({SEC_FILE_ENV})",
+            path.display()
+        );
+    }
+    let space = load_secfile_by(path.to_path_buf(), SecFileFmt::Yaml)
+        .map_err(|err| anyhow::anyhow!("failed to load secrets {}: {err}", path.display()))?;
+    let mut dict = EnvDict::new();
+    for (key, value) in space.no_sec() {
+        dict.insert(key, value);
+    }
+    Ok(dict)
 }
 
 #[cfg(test)]
@@ -233,7 +253,7 @@ password = "p"
 
     #[test]
     fn target_repository_is_namespace_plus_leaf() {
-        let config = Config::parse(sample()).expect("config");
+        let config = Config::parse_with(sample(), &EnvDict::new()).expect("config");
         let source = config.source("wist-field-api").expect("source");
         let target = config.target("tcr").expect("target");
         assert_eq!(target.repository_for(source), "cloud/wist-field-api");
@@ -241,9 +261,41 @@ password = "p"
     }
 
     #[test]
-    fn a_missing_environment_variable_is_named() {
-        let err = expand_env("token = ${WARP_HUB_TEST_MISSING_VAR}").unwrap_err();
-        assert!(err.to_string().contains("WARP_HUB_TEST_MISSING_VAR"));
+    fn a_missing_secret_is_named() {
+        let err = Config::parse_with("token = \"${SEC_WARP_HUB_TEST_MISSING}\"", &EnvDict::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("SEC_WARP_HUB_TEST_MISSING"));
+    }
+
+    /// 密钥文件的键（orion 统一成 `SEC_` 前缀、全大写）能被 `${...}` 展开。
+    #[test]
+    fn secrets_can_come_from_the_sec_dict() {
+        let mut dict = EnvDict::new();
+        dict.insert("SEC_TCR_PASSWORD", ValueType::from("s3cret"));
+        let raw = sample().replace("password = \"p\"", "password = \"${SEC_TCR_PASSWORD}\"");
+        let config = Config::parse_with(&raw, &dict).expect("config");
+        assert_eq!(
+            config.target("tcr").expect("target").password.as_deref(),
+            Some("s3cret")
+        );
+    }
+
+    /// 密钥文件：键会被 orion 规范成 `SEC_` 前缀 + 全大写，配置里用 `${SEC_...}` 引用。
+    #[test]
+    fn a_secret_file_is_loaded_and_keys_are_normalized() {
+        let dir = std::env::temp_dir().join(format!("warp-hub-sec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("sec-value.yml");
+        std::fs::write(&path, "tcr_password: from-file\n").expect("write");
+        let dict = load_sec_file(&path).expect("load");
+        let raw = sample().replace("password = \"p\"", "password = \"${SEC_TCR_PASSWORD}\"");
+        let config = Config::parse_with(&raw, &dict).expect("config");
+        assert_eq!(
+            config.target("tcr").expect("target").password.as_deref(),
+            Some("from-file")
+        );
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir(&dir).ok();
     }
 
     #[test]
@@ -252,7 +304,7 @@ password = "p"
             r#"namespace = "cloud""#,
             "namespace = \"cloud\"\ninsecure = true\nca_file = \"/tmp/ca.pem\"",
         );
-        assert!(Config::parse(&raw).is_err());
+        assert!(Config::parse_with(&raw, &EnvDict::new()).is_err());
     }
 
     #[test]
@@ -266,6 +318,6 @@ name = "tcr"
 registry = "other.example"
 "#
         );
-        assert!(Config::parse(&raw).is_err());
+        assert!(Config::parse_with(&raw, &EnvDict::new()).is_err());
     }
 }

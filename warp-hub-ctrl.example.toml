@@ -1,17 +1,18 @@
 # warp-hub-ctrl 示例配置
 #
-# 凭据只写 `${VAR}`（变量缺失会在加载期报错并点名），不要在这里落明文。
+# 凭据只写 `${SEC_XXX}`（从 `WARP_HUB_SEC_FILE` 指向的密钥文件读，环境变量可覆盖；
+# 变量缺失会在加载期报错并点名），不要在这里落明文。
 # 设计见 `wist-design/doc/design/foundation/artifact-and-image-distribution.md`。
 
 [server]
 # HK 主机上默认只绑回环；管理面走 VPN / 内网。
 listen_addr = "127.0.0.1:19300"
 # 管理面令牌：**必须配**（`serve` 没有它拒绝启动）。
-token = "${WARP_HUB_ADMIN_TOKEN}"
+token = "${SEC_WARP_HUB_ADMIN_TOKEN}"
 
 [ledger]
 # PG 账本；不配 = 内存账本（只用于本地联调，重启即丢）。
-database_url = "${WARP_HUB_DB_URL}"
+database_url = "${SEC_WARP_HUB_DB_URL}"
 
 # ── 源：只有登记过的组件能被分发（allowlist） ─────────────────────────────
 [[sources]]
@@ -20,29 +21,29 @@ registry = "ghcr.io"
 repository = "dayu-sec/wist-field-api"
 # 公开包可以省略凭据；私有包用 GitHub PAT（read:packages）。
 # username = "seeker-zuo"
-# password = "${GITHUB_TOKEN}"
+# password = "${SEC_GITHUB_TOKEN}"
 
 # ── 目标：多云，各自凭据 / 并发 ──────────────────────────────────────────
 [[targets]]
 name = "tcr"
 registry = "dy-sec.tencentcloudcr.com"
 namespace = "cloud"
-username = "${TCR_USERNAME}"
-password = "${TCR_PASSWORD}"
+username = "${SEC_TCR_USERNAME}"
+password = "${SEC_TCR_PASSWORD}"
 
 # [[targets]]
 # name = "acr"
 # registry = "registry.cn-hongkong.aliyuncs.com"
 # namespace = "dayu"
-# username = "${ACR_USERNAME}"
-# password = "${ACR_PASSWORD}"
+# username = "${SEC_ACR_USERNAME}"
+# password = "${SEC_ACR_PASSWORD}"
 
 # [[targets]]
 # name = "site-harbor"
 # registry = "harbor.example.internal"
 # namespace = "wist"
-# username = "${HARBOR_ROBOT}"
-# password = "${HARBOR_SECRET}"
+# username = "${SEC_HARBOR_ROBOT}"
+# password = "${SEC_HARBOR_SECRET}"
 # 自签证书：给 CA，不要直接 insecure。
 # ca_file = "/etc/warp-hub/ca.pem"
 # insecure = false

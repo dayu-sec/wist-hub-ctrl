@@ -26,7 +26,8 @@ RUN apt-get update \
 COPY ${TARGETARCH}/warp-hub-ctrl /usr/local/bin/warp-hub-ctrl
 
 # 配置与密钥**不进镜像**：由 stack 挂载到 /etc/warp-hub。
-ENV WARP_HUB_CONFIG=/etc/warp-hub/warp-hub-ctrl.toml
+ENV WARP_HUB_CONFIG=/etc/warp-hub/warp-hub-ctrl.toml \
+    WARP_HUB_SEC_FILE=/etc/warp-hub/sec-value.yml
 
 USER 10001:10001
 

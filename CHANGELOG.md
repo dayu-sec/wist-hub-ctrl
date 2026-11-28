@@ -21,3 +21,7 @@
   没配 PG 时退化为内存账本（只用于本地联调）。
 - **CLI**：`plan`（只算不搬）、`sync`、`status`；`serve` 提供 `/healthz`、`/metrics`、
   `/api/syncs`、`/api/targets`（管理面要求 `[server] token`）。
+- **密钥**走 `sec-value.yml`（`WARP_HUB_SEC_FILE`，缺省 `~/.galaxy/sec_value.yml`）：
+  与 `wist-evidence` / `wist-center` 同一套 `orion-sec` / `orion-variate` 口径 ——
+  `${SEC_...}` 先查文件、环境变量覆盖，展开后仍含占位符就启动失败并点名；
+  文件里的键会被规范成 `SEC_` 前缀 + 全大写（`tcr_password` 等价于 `SEC_TCR_PASSWORD`）。

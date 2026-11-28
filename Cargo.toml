@@ -23,6 +23,9 @@ env_logger = "0.11"
 futures-util = "0.3"
 hex = "0.4"
 log = "0.4"
+# 密钥文件 + `${SEC_...}` 展开：与 wist-evidence / wist-center 同一套口径。
+orion-sec = "0.7"
+orion-variate = "0.14"
 # OCI Distribution API 全走运行时 HTTP；rustls 后端（不依赖系统 OpenSSL）。
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
 serde = { version = "1", features = ["derive"] }
