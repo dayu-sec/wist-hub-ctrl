@@ -1,0 +1,49 @@
+name: Build & Test
+
+on:
+  push:
+    branches:
+      - "*"
+  pull_request:
+    # `synchronize` 是必须的：dependabot rebase 之后只会发这个事件，
+    # 漏了就会出现「PR 有更新但没有 CI」，然后靠人工判断能不能合。
+    types: [opened, reopened, synchronize]
+    branches:
+      - "*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cargo fmt
+        run: cargo fmt --check
+
+      # 全 feature 体检：PG 账本也要过一遍静态检查。
+      # `--locked`：防止 gx 升版本后 Cargo.lock 与 Cargo.toml 不一致（镜像里也带 --locked，会直接失败）。
+      - name: Cargo clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      # 契约测试跑内存账本：不依赖 PG，几秒出结果。
+      - name: Cargo test (memory backends)
+        run: cargo test --locked --no-default-features --all-targets
+
+      # 生产默认构建：验证 pg feature 能编过。
+      - name: Cargo build (release, default features)
+        run: cargo build --release
