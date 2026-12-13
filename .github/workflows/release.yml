@@ -62,6 +62,12 @@ jobs:
     permissions:
       contents: read
       packages: write
+    # TCR 是**可选**的国内镜像源：没配 secrets 就只推 ghcr。
+    # 不能把 `secrets.*` 直接写进 `if`（GitHub 不暴露给 job/step 的 if 表达式），
+    # 所以先落到 env，再用 `env.TCR_USERNAME != ''` 判断。
+    env:
+      TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+      TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -94,27 +100,33 @@ jobs:
       # 国内镜像源（腾讯云 TCR）：国内服务器拉 ghcr.io 很慢，客户端改用 TCR 地址。
       # 凭据在 TCR 控制台生成（访问凭证，需 push 权限），存 GitHub Secrets：
       # TCR_USERNAME / TCR_PASSWORD；仓库也要先在 TCR 控制台建好（namespace `cloud`）。
+      # 没配就跳过：ghcr 是必需源，TCR 是可选源。
       - name: Login to TCR
+        if: env.TCR_USERNAME != '' && env.TCR_PASSWORD != ''
         uses: docker/login-action@v3
         with:
           registry: dy-sec.tencentcloudcr.com
-          username: ${{ secrets.TCR_USERNAME }}
-          password: ${{ secrets.TCR_PASSWORD }}
+          username: ${{ env.TCR_USERNAME }}
+          password: ${{ env.TCR_PASSWORD }}
 
       - name: Compute image tags
         id: meta
         run: |
           # 预发布 tag 只推该 tag，**不覆盖 :latest**。
-          # 两个源（ghcr / TCR）同进退：客户端只选一个地址，不该出现“一边有一边没有”。
+          # 配了 TCR 凭据时两个源同进退：客户端只选一个地址，不该出现“一边有一边没有”。
           tcr="dy-sec.tencentcloudcr.com/cloud/${{ github.event.repository.name }}"
           tags="ghcr.io/${{ github.repository }}:${{ github.ref_name }}"
-          tags="$(printf '%s\n%s' "$tags" "$tcr:${{ github.ref_name }}")"
+          if [ -n "${TCR_USERNAME}" ] && [ -n "${TCR_PASSWORD}" ]; then
+            tags="$(printf '%s\n%s' "$tags" "$tcr:${{ github.ref_name }}")"
+          fi
           case "${{ github.ref_name }}" in
             *-*)
               ;;
             *)
               tags="$(printf '%s\n%s' "$tags" "ghcr.io/${{ github.repository }}:latest")"
-              tags="$(printf '%s\n%s' "$tags" "$tcr:latest")"
+              if [ -n "${TCR_USERNAME}" ] && [ -n "${TCR_PASSWORD}" ]; then
+                tags="$(printf '%s\n%s' "$tags" "$tcr:latest")"
+              fi
               ;;
           esac
           printf 'tags<<__EOF__\n%s\n__EOF__\n' "$tags" >> "$GITHUB_OUTPUT"
