@@ -209,9 +209,11 @@ async fn serve(store: Arc<ConfigStore>, ledger: Arc<dyn Ledger>) -> anyhow::Resu
         );
     }
     // 开放面的令牌**只来自 cred**，不接受 break-glass，也不自己配置令牌。
+    // 配了地址但还没接入 cred 时：不启动 listener（没有可验证的令牌），但保留 [open]
+    // 里的对外基址——页面要能显示真实地址而不是占位符。
     if config.open.is_some() && credentials.is_none() {
-        anyhow::bail!(
-            "[open] 需要 [credentials]：开放面的令牌必须由 wist-cred 签发（不在本地配置令牌）"
+        log::warn!(
+            "open surface configured but disabled: no [credentials] — tokens must come from wist-cred"
         );
     }
     if let (Some(open), Some(runtime)) = (config.open.as_ref(), credentials.as_deref()) {
@@ -235,7 +237,10 @@ async fn serve(store: Arc<ConfigStore>, ledger: Arc<dyn Ledger>) -> anyhow::Resu
     if config.poller.enabled {
         tokio::spawn(warp_hub_ctrl::poller::serve(store.clone(), ledger.clone()));
     }
-    let open_listen = config.open.as_ref().map(|open| open.listen_addr.clone());
+    let open_listen = credentials
+        .as_ref()
+        .and_then(|_| config.open.as_ref())
+        .map(|open| open.listen_addr.clone());
     let state = warp_hub_ctrl::http::AppState {
         config: store,
         ledger,

@@ -1356,12 +1356,14 @@ async fn api_status(State(state): State<AppState>) -> Response {
     let checked_at_ms = now_ms();
     let base_url = open.and_then(|open| open.base_url());
     let openapi = crate::openapi::open_surface(env!("CARGO_PKG_VERSION"), base_url.as_deref());
+    // listener 只有在 cred 就位时才启动；没 cred 仍返回基址与 spec（页面要显示真实地址）。
+    let enabled = open.is_some() && state.credentials.is_some();
     let interfaces = match open {
-        Some(open) => probe_open_surface(open, checked_at_ms).await,
-        None => Vec::new(),
+        Some(open) if enabled => probe_open_surface(open, checked_at_ms).await,
+        _ => Vec::new(),
     };
     Json(json!({
-        "enabled": open.is_some(),
+        "enabled": enabled,
         "listen_addr": open.map(|open| open.listen_addr.clone()),
         "base_url": base_url,
         "credentials_enabled": state.credentials.is_some(),
@@ -1462,6 +1464,14 @@ async fn api_self_check(
         }))
         .into_response();
     };
+    if state.credentials.is_none() {
+        return Json(json!({
+            "enabled": false,
+            "checked_at_ms": now_ms(),
+            "results": [],
+        }))
+        .into_response();
+    }
     let token = body
         .and_then(|Json(body)| body.token)
         .map(|token| token.trim().to_string())
@@ -1926,6 +1936,33 @@ repository = "dayu-sec/wist-field-api"
         for path in body["openapi"]["paths"].as_object().unwrap().keys() {
             assert!(path.starts_with("/open/v1"), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn open_base_url_is_reported_even_before_credentials() {
+        // 配了地址、还没接 cred：listener 不启动（enabled=false），但基址要写进 spec，
+        // 页面 curl 才能显示真实地址而不是占位符。
+        let config = Config::parse_with(
+            r#"
+[server]
+token = "legacy-token"
+
+[open]
+public_base_url = "hub.dev.wist.lab"
+"#,
+            &EnvDict::new(),
+        )
+        .expect("config");
+        let app = app_with(config, None);
+        let (status, body) = get(&app, "/api/api-status", Some("legacy-token")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], false);
+        assert!(body["interfaces"].as_array().unwrap().is_empty());
+        assert_eq!(body["base_url"], "https://hub.dev.wist.lab");
+        assert_eq!(
+            body["openapi"]["servers"][0]["url"],
+            "https://hub.dev.wist.lab"
+        );
     }
 
     #[tokio::test]
