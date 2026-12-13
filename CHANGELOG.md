@@ -1,5 +1,32 @@
 # CHANGELOG
 
+## 0.1.0-alpha.2 · 2026-12-13
+
+### 变更（公开面与管理面分离）
+
+- 路由分成两个监听：管理面 `/api/*`（控制台专用，admin 角色）与开放面 `/open/v1/*`
+  （站点 / 安装脚本，`download` 角色）；两边路由**互不互通**：管理路由打在开放口是 404，
+  反之一样。
+- 开放面令牌**只来自 wist-cred**（同一块摘要表，不引入第二套凭据）：角色 `download`，
+  且必须声明 `resources.components`；没声明 → 403 `component_scope_required`，
+  不在范围内 → 404（不区分“不存在”与“无权”）。
+- `[open]` 配置：`listen_addr`（默认 `0.0.0.0:19301`）/ `required_roles` / `allow_admin` /
+  `public_base_url`。启用 `[open]` 必须有 `[credentials]`（启动期校验）。
+- 新增 `[credentials].max_ttl_by_role`：cred 签多长由签发方提议，**用多久算有效由本服务裁**。
+
+### 变更（零信任）
+
+- 鉴权从 10 个 handler 里移到**路由层中间件**（默认拒绝）：新增路由忘标注也受保护。
+- `/livez` 成为唯一匿名路由，且**只回 `{"status":"ok"}`**；`/healthz`（含版本 / 计数 /
+  轮询 / 凭据状态）与 `/metrics` 现在**要令牌**。
+- 开放面**不接受** break-glass 口令（它只属于管理面的应急入口）。
+- `/api/meta` 只列管理接口，并附开放面的展示视图；开放面自述在 `/open/v1/meta`。
+
+### 兼容性
+
+- 外部如果直接用 `/api/components...` 拿包，需要迁到 `/open/v1/...`（管理面那三个接口保留给控制台）。
+- 容器健康检查从 `/healthz` 改为 `/livez`。
+
 ## 0.1.0-alpha · 2026-12-13
 
 ### 新增（管理面接入 `wist-cred`）

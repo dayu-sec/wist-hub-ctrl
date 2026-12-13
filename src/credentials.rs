@@ -87,8 +87,9 @@ impl std::fmt::Debug for CredentialRuntime {
 }
 
 impl CredentialRuntime {
-    /// 校验一次 bearer token：`Ok` 带主体与角色，`Err` 带对外错误类别。
+    /// 校验一次 bearer token：`Ok` 带主体、角色与资源范围。
     ///
+    /// **不在这里判角色**：管理面与开放面认的角色不同，角色检查由各自中间件做。
     /// 摘要表读失败（磁盘 / 权限）**不是**「令牌不对」：返回 [`VerifyError::StoreUnavailable`]，
     /// 调用方应该报 500，而不是让所有人重新签发 token。
     pub fn verify(&self, token: &str) -> Result<Caller, VerifyError> {
@@ -104,20 +105,6 @@ impl CredentialRuntime {
                 return Err(VerifyError::Invalid);
             }
         };
-        if !credential
-            .roles
-            .iter()
-            .any(|role| self.required_roles.iter().any(|required| required == role))
-        {
-            log::warn!(
-                "event=HubForbidden subject={} credential_id={} roles={:?} required={:?}",
-                credential.subject,
-                credential.credential_id,
-                credential.roles,
-                self.required_roles,
-            );
-            return Err(VerifyError::RoleRequired);
-        }
         log::info!(
             "event=HubAuthGranted subject={} credential_id={} roles={:?}",
             credential.subject,
@@ -127,7 +114,23 @@ impl CredentialRuntime {
         Ok(Caller {
             subject: credential.subject.clone(),
             roles: credential.roles.clone(),
+            resources: credential.resources.clone(),
         })
+    }
+
+    /// 管理面：在 [`verify`](Self::verify) 之上再要求管理角色。
+    pub fn verify_admin(&self, token: &str) -> Result<Caller, VerifyError> {
+        let caller = self.verify(token)?;
+        if !caller.has_any_role(&self.required_roles) {
+            log::warn!(
+                "event=HubForbidden subject={} roles={:?} required={:?}",
+                caller.subject,
+                caller.roles,
+                self.required_roles,
+            );
+            return Err(VerifyError::RoleRequired);
+        }
+        Ok(caller)
     }
 
     pub fn listen(&self) -> SocketAddr {
@@ -137,6 +140,11 @@ impl CredentialRuntime {
     /// cred 侧登记的认证系统名（凭据的 `audience`）。
     pub fn audience(&self) -> &str {
         &self.peer.config().audience
+    }
+
+    /// 本服务认的角色词汇表（来自 `cred.toml` 的 `[verify].roles`）。
+    pub fn known_roles(&self) -> &[String] {
+        &self.peer.config().known_roles
     }
 
     /// 当前能通过认证的 token 条数。
@@ -161,6 +169,47 @@ impl CredentialRuntime {
 pub struct Caller {
     pub subject: String,
     pub roles: Vec<String>,
+    /// 签发方给的资源范围（`kind → 值列表`），由 cred 在签发时声明。
+    ///
+    /// 开放面用它收窄可见组件：`resources["components"]`。
+    pub resources: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl Caller {
+    /// 命中任意一个角色即可。
+    pub fn has_any_role(&self, roles: &[String]) -> bool {
+        self.roles
+            .iter()
+            .any(|role| roles.iter().any(|want| want == role))
+    }
+
+    /// 开放面能看的组件。
+    ///
+    /// **零信任默认拒绝**：没有 `resources.components` 的下载凭据一律不放行——
+    /// “不写范围＝全部”会让漏配直接变成过度授权。管理角色可越过范围。
+    pub fn component_scope(&self, component: &str, admin_roles: &[String]) -> ComponentScope {
+        if self.has_any_role(admin_roles) {
+            return ComponentScope::Allowed;
+        }
+        match self.resources.get("components") {
+            None => ComponentScope::ScopeRequired,
+            Some(components) if components.is_empty() => ComponentScope::ScopeRequired,
+            Some(components) if components.iter().any(|item| item == component) => {
+                ComponentScope::Allowed
+            }
+            Some(_) => ComponentScope::Denied,
+        }
+    }
+}
+
+/// 开放面的组件可见性判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComponentScope {
+    Allowed,
+    /// 凭据没有声明 `resources.components`：属于签发疏漏，不是“看不见”。
+    ScopeRequired,
+    /// 声明了范围，但不包含这个组件。
+    Denied,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +265,9 @@ pub fn build(config: &CredentialsConfig) -> anyhow::Result<CredentialRuntime> {
     let mut peer_config = PeerConfig::new(cred.verify.audience.clone(), store_path(config, base))
         .known_roles(cred.verify.roles.clone())
         .require_signature(cred.verify.require_signature);
+    for (role, seconds) in &config.max_ttl_by_role {
+        peer_config = peer_config.max_ttl(role.clone(), *seconds);
+    }
     for issuer in &cred.verify.allowed_issuers {
         peer_config = peer_config.allow_issuer(issuer.clone());
     }
@@ -361,7 +413,7 @@ pub(crate) mod tests {
     pub(crate) fn peer(tag: &str) -> Arc<Peer> {
         let config = PeerConfig::new("warp-hub", temp_dir(tag).join("credentials.json"))
             .allow_issuer("wist-cred")
-            .known_roles(["admin", "read"]);
+            .known_roles(["admin", "read", "download"]);
         Peer::open(config).expect("open peer")
     }
 
@@ -394,6 +446,21 @@ pub(crate) mod tests {
         }
     }
 
+    /// 带 `resources.components` 的凭据（开放面用）。
+    pub(crate) fn scoped_entry(
+        token: &str,
+        subject: &str,
+        roles: &[&str],
+        components: &[&str],
+    ) -> CredentialEntry {
+        let mut entry = entry(token, subject, roles);
+        entry.resources.insert(
+            "components".to_string(),
+            components.iter().map(|item| item.to_string()).collect(),
+        );
+        entry
+    }
+
     pub(crate) async fn register(peer: &Arc<Peer>, entry: CredentialEntry) {
         let mut request = Request::builder()
             .method("POST")
@@ -423,8 +490,14 @@ pub(crate) mod tests {
     async fn a_read_credential_is_authenticated_but_forbidden() {
         let peer = peer("read");
         register(&peer, entry("wcr-read", "dashboard", &["read"])).await;
+        let runtime = runtime(peer);
+        // verify 只看凭据本身（角色由各个面自己判）；verify_admin 才是管理面的门。
         assert_eq!(
-            runtime(peer).verify("wcr-read"),
+            runtime.verify("wcr-read").expect("authenticated").roles,
+            vec!["read".to_string()]
+        );
+        assert_eq!(
+            runtime.verify_admin("wcr-read"),
             Err(VerifyError::RoleRequired)
         );
     }

@@ -255,11 +255,13 @@ warp-hub-ctrl status  --limit 20
 warp-hub-ctrl package --component wist-field-api --tag v0.8.0-alpha [--storage tx-cos]
 warp-hub-ctrl poll
 
-# HTTP（管理面，cred 令牌 / mTLS）
-GET  /healthz
-GET  /api/meta                 # 接口清单（WEB 接口自检页的数据源）
+# HTTP：管理面（控制台专用，admin 角色）
+GET  /livez                     # 匿名，仅 {"status":"ok"}（编排探活）
+GET  /healthz                   # 要令牌：版本 / 账本 / 轮询 / 凭据计数
+GET  /metrics                   # 要令牌
+GET  /api/meta                  # 管理接口清单（WEB 接口自检页的数据源）
 GET  /api/targets
-GET  /api/storages             # 对象存储端点 / 桶 / 前缀（不回声凭据）
+GET  /api/storages              # 对象存储端点 / 桶 / 前缀（不回声凭据）
 POST /api/syncs            {component, tag, targets?, force?}
 GET  /api/syncs?component=&version=&state=
 GET  /api/syncs/{id}
@@ -268,22 +270,28 @@ GET  /api/sources/{component}/artifacts   # best-effort：ghcr tags + GitHub Rel
 GET  /api/components
 GET  /api/components/{component}/downloads?version=&expires=
 GET  /api/downloads/{component}/{version}/{file}?storage=&expires=   # 302 现签 URL
-POST /api/syncs            {component, tag, targets?, force?}
 POST /api/syncs/{id}/retry {targets?}
 
-# P1：制品的站点下载面（Release assets）
-GET  /artifacts/{component}/{version}/{file}
+# HTTP：开放面（站点 / 安装脚本，download 角色 + resources.components）
+GET  /open/v1/meta
+GET  /open/v1/components/{component}/downloads?version=&expires=
+GET  /open/v1/download/{component}/{version}/{file}?storage=&expires=   # 302 现签 URL
 ```
 
-- **已实现（P1）**：`GET /healthz`、`GET /api/targets`、`GET /api/syncs`、`GET /api/syncs/{id}`、
-  `POST /api/sources`。`POST /api/syncs*` 与 `/artifacts/...` 仍是规划。
+- **已实现（P1）**：`/livez`、`/healthz`、`/api/targets`、`/api/syncs`、`/api/syncs/{id}`、
+  `POST /api/sources`、`/api/components`、下载面，以及开放面 `/open/v1/*`。
+  `POST /api/syncs*` 仍是规划。
+- **管理面与开放面分开**：两个监听、两套角色；管理路由不会出现在开放口上。
+  令牌都来自 `wist-cred`（同一摘要表），开放面不另配站点令牌。
 - `POST /api/sources` 把新源写到主配置同级的 `<配置名>.d/<component>.toml`（0600）并热更新内存快照；
   最简请求体是 `{"repo":"owner/repo"}`：组件名取仓库名、镜像取 `ghcr.io/owner/repo`，
   Release 包在配了 `[github] token` + target 下的 `[targets.storage]` 时自动开启。见 §17「源管理」。
 - `GET /api/sources/{component}/artifacts`：源详情页的只读探测（registry `tags/list` +
   GitHub Releases/assets）；两边独立失败，错误分别落在 `image.error` / `release_error`。
-- **下载地址**：`GET /api/components` / `GET /api/components/{component}/downloads` /
-  `GET /api/downloads/{component}/{version}/{file}`。返回镜像引用与 COS/OSS 预签名 GET URL；
+- **下载地址**：管理面 `GET /api/components` / `GET /api/components/{component}/downloads` /
+  `GET /api/downloads/{component}/{version}/{file}`；开放面同一份数据在
+  `GET /open/v1/components/{component}/downloads` / `GET /open/v1/download/{component}/{version}/{file}`。
+  返回镜像引用与 COS/OSS 预签名 GET URL；
   `version` 省略取最近一次 run 或 `hub_object` 最新版本，`expires` 默认 300s（30–3600）。
   稳定链接是 302，预签名 URL 过期前可直接下载。见 §17「下载面」。
 
@@ -298,11 +306,16 @@ GET  /artifacts/{component}/{version}/{file}
 | 并发 | 同一 `(component, version, target)` 串行；不同目标并行 |
 | 恢复 | 进程重启后把 `running` 视为 `pending` 重跑（幂等靠 FR-8/FR-10）；轮询另加 `stale_running_secs` 窗口，避免和在跑的 CLI 撞车（§4.6） |
 
-## 9. 安全
+## 9. 安全（零信任）
 
-- 管理面鉴权：cred 令牌（`wcr_…`，与 field 侧同一套 `wist-cred-peer`）或 mTLS；**不允许无鉴权**。
+- **零信任**：管理面与开放面都是逐请求验凭据；绑定内网 IP / 防火墙只是纵深防御，
+  不参与授权判断。唯一匿名路由是 `/livez`（零信息量）。
+- 鉴权在路由层中间件（默认拒绝），不在 handler 里：新增路由忘标注也受保护。
+- 管理面鉴权：cred 令牌（`wcr_…`，`admin` 角色）或 break-glass；**不允许无鉴权**。
   实现口径：`[credentials] file = <cred.toml>`（cred 通过 mTLS 推摘要，ctrl 只存 sha256）；
-  未带 token → 401，token 无效 / 过期 / 撤销 → 401，角色不够 → **403**；`[server] token` 仅作 break-glass。
+  未带 token → 401，token 无效 / 过期 / 撤销 → 401，角色不够 → **403**；
+- 开放面鉴权：同一份 `[credentials]`，角色 `download` + `resources.components`；
+  没声明范围 → 403，不在范围 → 404。break-glass **不接受**在开放面。
 - 只搬不执行：服务不跑镜像、不执行仓里的任何脚本；不解析 Dockerfile。
 - 凭据最小权限：每个目标一条只对该 namespace 有 push 的凭据。
 - 审计：谁在什么时候把哪个版本推到哪个目标（`sync_run.actor`）。

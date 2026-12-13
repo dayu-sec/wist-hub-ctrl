@@ -20,7 +20,7 @@ token = "${SEC_WARP_HUB_ADMIN_TOKEN}"
 # 材料全部来自接入命令落的 `cred.toml`（`[identity]` + `[verify]`）；这里只写一句 `file`。
 # 接入命令（在 warp-hub 主机、栈根目录跑）：
 #   curl -fsSLk 'https://cred.example.com:4444/enroll/wot_…/join.sh' \
-#     | bash -s -- --dir './identity/hub/cred' --roles admin,read
+#     | bash -s -- --dir './identity/hub/cred' --roles admin,read,download
 # 部署时记得在 wist-cred 侧把本服务的收数地址登记成
 #   https://<warp-hub 主机>:3103/api/v1/internal/credentials
 # 配了这一段之后：管理面先认 `wcr_…` 凭据 token，`[server] token` 仅作 break-glass。
@@ -33,6 +33,21 @@ token = "${SEC_WARP_HUB_ADMIN_TOKEN}"
 # store_path = "credentials.json"
 # 进管理面需要的角色（命中一个即可）。
 # required_roles = ["admin"]
+# 角色 → 有效期上限（秒）：凭据是 cred 签的，但用多久算有效由本服务决定。
+# max_ttl_by_role = { admin = 86400, download = 2592000 }
+
+# ── 开放面（站点 / 安装脚本）──────────────────────────────────────────
+# 与管理面**分监听**：管理路由不会出现在这个口上，反之亦然。
+# 令牌**只来自 wist-cred**（同一块摘要表）；这里不配任何站点令牌。
+# 角色 `download` + `resources.components`（cred 签发时声明）决定能拿哪些组件；
+# 没声明 components 的下载凭据一律 403（不做“不写 = 全部”）。
+# [open]
+# listen_addr = "0.0.0.0:19301"
+# required_roles = ["download"]
+# 管理角色是否也能用开放面（控制台展示下载地址需要）。默认 true。
+# allow_admin = true
+# 对外基址，用于拼稳定下载链接；不配时只返回相对路径。
+# public_base_url = "https://dl.example.com"
 
 [ledger]
 # PG 账本；不配 = 内存账本（只用于本地联调，重启即丢）。

@@ -793,6 +793,7 @@ repository = "dayu-sec/demo"
         .oneshot(
             axum::http::Request::builder()
                 .uri("/healthz")
+                .header("authorization", "Bearer s3cret")
                 .body(axum::body::Body::empty())
                 .expect("request"),
         )

@@ -53,6 +53,9 @@ pub struct Config {
     /// 配了就按 cred 签发的 token 验；`[server] token` 降级为 break-glass。
     #[serde(default)]
     pub credentials: Option<CredentialsConfig>,
+    /// 开放面（站点 / 安装脚本）。配了才起第二个 listener，且必须同时配 `[credentials]`。
+    #[serde(default)]
+    pub open: Option<OpenConfig>,
     #[serde(default)]
     pub sources: Vec<Source>,
     #[serde(default)]
@@ -101,6 +104,12 @@ pub struct CredentialsConfig {
     /// 进管理面需要的角色（命中一个即可，默认 `admin`）。
     #[serde(default = "default_admin_roles")]
     pub required_roles: Vec<String>,
+    /// 角色 → 有效期上限（秒）。命中多条取最小。
+    ///
+    /// 凭据是 cred 签的，但**用多久算有效是本服务（X）的决定**：
+    /// 这里把「谁能持有多久」收回到部署侧，换个签发时长不需要改 X。
+    #[serde(default)]
+    pub max_ttl_by_role: std::collections::BTreeMap<String, i64>,
 }
 
 fn default_credentials_listen() -> String {
@@ -109,6 +118,45 @@ fn default_credentials_listen() -> String {
 
 fn default_admin_roles() -> Vec<String> {
     vec!["admin".to_string()]
+}
+
+/// 开放面（站点 / 安装脚本）。
+///
+/// **和不出名的管理面分监听、分角色**：
+///   · 管理面（`[server]`）只给控制台，绑定内网 / 回环；
+///   · 开放面单独绑定，对外发布；两边的路由在对方监听上直接 404。
+///
+/// 凭据**只来自 wist-cred**（同一块摘要表），这里不存任何站点令牌：
+/// 角色决定哪个面可用，`resources.components` 决定能拿哪些组件。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenConfig {
+    /// 开放面监听（默认 `0.0.0.0:19301`）。
+    #[serde(default = "default_open_listen")]
+    pub listen_addr: String,
+    /// 进开放面需要的角色（默认 `download`）。启用 `allow_admin` 时管理角色也算。
+    #[serde(default = "default_open_roles")]
+    pub required_roles: Vec<String>,
+    /// 管理角色（`[credentials].required_roles`）是否也能用开放面。
+    /// 默认开：控制台要用自己的令牌展示下载地址。
+    #[serde(default = "default_true")]
+    pub allow_admin: bool,
+    /// 对外基址（如 `https://dl.example.com`），用于拼稳定下载链接；
+    /// 不配时只返回相对路径 `/open/v1/download/...`。
+    #[serde(default)]
+    pub public_base_url: Option<String>,
+}
+
+fn default_open_listen() -> String {
+    "0.0.0.0:19301".to_string()
+}
+
+fn default_open_roles() -> Vec<String> {
+    vec!["download".to_string()]
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// 一个对象存储端点（P1：腾讯 COS / 阿里 OSS）。

@@ -21,7 +21,7 @@
 | blob 级幂等（目标 `HEAD` 跳过）、流式上传（不在本地落整镜像） | ✅ |
 | tag 最后写；digest 不一致按失败 | ✅ |
 | 账本：PG（`hub_run` / `hub_target` / `hub_blob` / `hub_object`） | ✅ |
-| CLI：`plan` / `sync` / `status` / `package` / `poll`；`serve`（`/healthz`、`/metrics`、`/api/syncs`、`/api/syncs/{id}`、`/api/targets`、`/api/storages`、`/api/meta`、`POST /api/sources`、`GET /api/sources/{component}/artifacts`、`GET /api/components`、`GET /api/components/{component}/downloads`、`GET /api/downloads/{component}/{version}/{file}`） | ✅ |
+| CLI：`plan` / `sync` / `status` / `package` / `poll`；`serve` 起**两个监听**：管理面（`/livez`、`/healthz`、`/metrics`、`/api/syncs`、`/api/syncs/{id}`、`/api/targets`、`/api/storages`、`/api/meta`、`POST /api/sources`、`GET /api/sources/{component}/artifacts`、`GET /api/components`、`GET /api/components/{component}/downloads`、`GET /api/downloads/{component}/{version}/{file}`）与开放面（`/open/v1/meta`、`/open/v1/components/{component}/downloads`、`/open/v1/download/{component}/{version}/{file}`） | ✅ |
 | 源 tag 被移动 / 目标 tag 冲突 → 默认拒绝，`--force` 才覆盖 | ✅ |
 | **定时轮询**（`[poller]`，默认 60s 查 `tags/list`，账本去重） | ✅ |
 | **「最新制品」**（`latest_only` + semver 排序，`-alpha` / `-beta` 照常分发） | ✅ |
@@ -80,8 +80,9 @@ ctrl 自动推导：
 
 ## 接口自检
 
-`GET /api/meta` 由 ctrl 自述接口清单（方法 / 路径 / 说明 / 是否鉴权 / 探测方式 / 是否外部），
-`warp-hub-web` 的「接口自检」页直接渲染，不在前端维护第二份。
+`GET /api/meta` 由 ctrl 自述**管理面**接口清单，`warp-hub-web` 的「接口自检」页直接渲染，
+不在前端维护第二份；开放面是另一份契约，自述在 `GET /open/v1/meta`（同一个人看得到，
+但**不是同一张表**：管理接口不会出现在开放面的清单里）。
 
 WEB 会定期在浏览器里真实请求这些只看不写的接口：
 
@@ -92,27 +93,30 @@ WEB 会定期在浏览器里真实请求这些只看不写的接口：
 
 ## 下载地址（API）
 
-```text
-GET /api/components
-     → { components: [{ component, image, releases, latest_version, latest_state, latest_at }] }
+两个面都说这件事，但受众不同：
 
-GET /api/components/{component}/downloads?version=&expires=
+- **管理面**（`/api/components...`）：控制台展示，令牌是 admin；
+- **开放面**（`/open/v1/...`）：站点 / 安装脚本用，令牌是 cred 签发的 `download` 角色，
+  且必须带 `resources.components` 范围。两边返回同一份数据，只是稳定下载链接指向各自的面。
+
+```text
+GET /open/v1/components/{component}/downloads?version=&expires=
      → { component, version, expires_in,
          images:   [{ target, reference, state, digest }],
          packages: [{ storage, key, file, size, sha256, state, download_path, url, expires_at }] }
 
-# `packages[].storage` 是所属 target 的存储名（`[targets.storage]` 自动取 target 名）
-
-GET /api/downloads/{component}/{version}/{file}?storage=&expires=
+GET /open/v1/download/{component}/{version}/{file}?storage=&expires=
      → 302 Location: <现签的 GET URL>
 ```
+
+管理面对应的是 `/api/components`、`/api/components/{component}/downloads`、
+`/api/downloads/{component}/{version}/{file}`。
 
 - `version` 省略：取账本里该组件最近一次 run，再退到 `hub_object` 的最新版本；都没有回 400 `version_required`。
 - `images`：源镜像 + 各目标云 image reference（`registry/repository:version`），`state`/`digest` 来自该版本最近一次 run。
 - `packages`：`hub_object` 里 `ok` / `skipped` 的对象；`url` 是 COS / OSS 的**预签名 GET URL**，`download_path` 是稳定链接（每次访问重新签名）。
 - `expires` 默认 300s，夹在 30–3600s。
-- 三个接口都要求管理面令牌（`wist-cred` 签发的 `wcr_…`，或 `[server] token` 应急）；
-  预签名 `url` 本身在过期前可直接下载，不需要令牌。
+- 三个接口都要求令牌（见下面「管理面鉴权」）；预签名 `url` 本身在过期前可直接下载，不需要令牌。
 - 签名算法：COS v5、OSS V4；**OSS 预签名尚未在真实桶上验证**。
 
 ### 对象存储地址与访问令牌
@@ -227,7 +231,10 @@ cargo test --no-default-features   # 内存账本（不依赖 PG）
 ## 管理面鉴权（`wist-cred`）
 
 `warp-hub-ctrl` 是 wist-cred 的**验证方（X）**：cred 签发 token 并通过 mTLS 推送摘要，
-ctrl 只存 sha256，管理面按摘要验 token。机制与 `wist-center` / `wist-field-api` 一致。
+ctrl 只存 sha256，两个面都按摘要验 token。机制与 `wist-center` / `wist-field-api` 一致。
+
+**零信任**：网络位置不产生任何权限——绑定内网 IP / 防火墙白名单只是纵深防御，
+每个请求都要带凭据；唯一匿名路由是 `/livez`（只回 `{"status":"ok"}`）。
 
 ```toml
 [credentials]
@@ -240,29 +247,49 @@ listen_addr = "0.0.0.0:3103"
 # store_path = "credentials.json"
 # 进管理面需要的角色（命中一个即可）。
 required_roles = ["admin"]
+# 角色 → 有效期上限（秒）：cred 签多长、这里说了算。
+max_ttl_by_role = { admin = 86400, download = 2592000 }
+
+# 开放面：站点 / 安装脚本。令牌同样来自 cred，这里不存任何令牌。
+[open]
+listen_addr = "0.0.0.0:19301"
+# 凭据必须带 download 角色，且 resources.components 非空（没声明范围 = 403，不是“全部”）。
+required_roles = ["download"]
+# 管理角色也能用开放面（控制台展示下载地址需要）。
+allow_admin = true
+# 对外基址；不配时只返回相对路径。
+# public_base_url = "https://dl.example.com"
 ```
 
 在 warp-hub 主机、栈根目录跑接入命令（地址由 cred 侧登记，不接受命令行参数）：
 
 ```bash
 curl -fsSLk 'https://cred.example.com:4444/enroll/wot_…/join.sh' \
-  | bash -s -- --dir './identity/hub/cred' --roles admin,read
+  | bash -s -- --dir './identity/hub/cred' --roles admin,read,download
 ```
 
 - cred 侧登记的本服务名（`audience`）必须与 `cred.toml` 的 `[verify].audience` 一致；
   收数地址是 `https://<warp-hub 主机>:3103/api/v1/internal/credentials`。
 - 启动期就把 TLS 建好：证书缺失 / 链不对**拒绝启动**，不留“只认凭据但 listener 起不来”的半启用状态。
 - 摘要表只落 sha256，不进 PG；撤销后重启不会复活。
-- `[server] token` 降级为 **break-glass**：cred 不可用 / 轮换期仍可用，命中打 `warn`。
+- `[server] token` 降级为 **break-glass**：只在**管理面**可用（命中打 `warn`），开放面不接受。
 - 状态语义：没带 token → 401 `missing_token`；token 不认识 / 过期 / 撤销 → 401 `invalid_token`；
-  认证通过但角色不够 → **403** `admin_role_required`；摘要表读不了 → 500。
+  认证通过但角色不够 → **403**（`admin_role_required` / `open_role_required`）；
+  开放面凭据没声明 `resources.components` → **403** `component_scope_required`；
+  不在授权范围的组件 → **404**（不区分“不存在”与“无权”）；
+  摘要表读不了 → 500。
 - `/healthz` 的 `credentials` 字段（`enabled` / `audience` / `registered`）用来确认推送是否真到了；
   `registered = 0` 先查 cred 侧的对端登记与收数地址。
 
 ## 安全
 
-- 管理面必须配 `[credentials]` 或 `[server] token`（两者都没有时 `serve` 拒绝启动），默认只绑回环；
-- 支持 `admin` / `read` 等角色，`read` 能认证但进不了管理面（403），便于给看板发只读凭据；
+- **零信任**：管理面与开放面都是逐请求验凭据；网络位置（回环 / 内网 / VPN）不参与授权判断。
+  唯一匿名路由是 `/livez`（零信息量）；`/healthz` 与 `/metrics` 也要令牌。
+- 管理面必须配 `[credentials]` 或 `[server] token`（两者都没有时 `serve` 拒绝启动）；
+  开放面启用时必须配 `[credentials]`（令牌只来自 wist-cred）。
+- 支持 `admin` / `read` / `download` 角色；`read` 能认证但进不了管理面（403），
+  `download` 只能进开放面且必须声明组件范围。
+- 鉴权在**路由层中间件**（默认拒绝），不在 handler 里；新增路由忘了标注也是受保护的。
 - `targets[].insecure` 只给内网自签用，日志会 warn；优先用 `ca_file`；
 - 不跑镜像、不执行仓里的脚本；只做 Digest 搬运。
 

@@ -208,6 +208,23 @@ async fn serve(store: Arc<ConfigStore>, ledger: Arc<dyn Ledger>) -> anyhow::Resu
             "管理面不允许无鉴权：配 [credentials]（wist-cred 的 cred.toml）或 [server] token"
         );
     }
+    // 开放面的令牌**只来自 cred**，不接受 break-glass，也不自己配置令牌。
+    if config.open.is_some() && credentials.is_none() {
+        anyhow::bail!(
+            "[open] 需要 [credentials]：开放面的令牌必须由 wist-cred 签发（不在本地配置令牌）"
+        );
+    }
+    if let (Some(open), Some(runtime)) = (config.open.as_ref(), credentials.as_deref()) {
+        let known = runtime.known_roles();
+        for role in &open.required_roles {
+            if !known.iter().any(|item| item == role) {
+                anyhow::bail!(
+                    "[open].required_roles 含 {role:?}，但 cred.toml 的 [verify].roles 没有它 \
+                     （重新跑 join.sh --roles … 或在 cred 侧补登记）"
+                );
+            }
+        }
+    }
     if credentials.is_some() && break_glass {
         log::warn!("[server] token 作为 break-glass 仍可用；日常入口应该走 wist-cred 凭据 token");
     }
@@ -218,26 +235,38 @@ async fn serve(store: Arc<ConfigStore>, ledger: Arc<dyn Ledger>) -> anyhow::Resu
     if config.poller.enabled {
         tokio::spawn(warp_hub_ctrl::poller::serve(store.clone(), ledger.clone()));
     }
+    let open_listen = config.open.as_ref().map(|open| open.listen_addr.clone());
     let state = warp_hub_ctrl::http::AppState {
         config: store,
         ledger,
         credentials,
     };
-    let app = warp_hub_ctrl::http::router(state);
-    let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
+
+    let admin_app = warp_hub_ctrl::http::admin_router(state.clone());
+    let admin_listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     log::info!(
-        "warp-hub-ctrl {} listening on {listen_addr}",
+        "warp-hub-ctrl {} management API on {listen_addr}",
         env!("CARGO_PKG_VERSION")
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    Ok(())
-}
+    let mut handles = vec![tokio::spawn(async move {
+        axum::serve(admin_listener, admin_app).await
+    })];
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    if let Some(open_listen) = open_listen {
+        let open_app = warp_hub_ctrl::http::open_router(state);
+        let open_listener = tokio::net::TcpListener::bind(&open_listen).await?;
+        log::info!("open API on {open_listen}");
+        handles.push(tokio::spawn(async move {
+            axum::serve(open_listener, open_app).await
+        }));
+    }
+
+    tokio::signal::ctrl_c().await?;
     log::info!("shutting down");
+    for handle in handles {
+        handle.abort();
+    }
+    Ok(())
 }
 
 async fn build_ledger(config: &Config) -> anyhow::Result<Arc<dyn Ledger>> {
