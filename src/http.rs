@@ -553,11 +553,6 @@ async fn open_meta(State(state): State<AppState>) -> Response {
                 "path": "/open/v1/download/{component}/{version}/{file}",
                 "summary": "稳定下载入口：302 到现签 URL",
             },
-            {
-                "method": "GET",
-                "path": "/livez",
-                "summary": "进程存活（匿名，零信息量）",
-            },
         ],
     }))
     .into_response()
@@ -570,13 +565,6 @@ async fn api_meta(State(state): State<AppState>) -> Response {
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "endpoints": [
-            {
-                "method": "GET",
-                "path": "/healthz",
-                "summary": "进程、账本、轮询与计数（不需要令牌）",
-                "auth": false,
-                "probe": "health",
-            },
             {
                 "method": "GET",
                 "path": "/api/meta",
