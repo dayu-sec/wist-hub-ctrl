@@ -8,9 +8,27 @@ permissions:
   contents: read
 
 jobs:
+  # 0. TCR 是**可选**的国内镜像源：org / repo 没配 secrets 就整段跳过。
+  #    job 级的 `if` 拿不到 `secrets` 上下文，所以先用一个 gate job 把「有没有凭据」落成 output。
+  gate:
+    runs-on: ubuntu-24.04
+    outputs:
+      tcr: ${{ steps.check.outputs.tcr }}
+    steps:
+      - id: check
+        env:
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: |
+          if [ -n "${TCR_USERNAME}" ] && [ -n "${TCR_PASSWORD}" ]; then
+            echo "tcr=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tcr=false" >> "$GITHUB_OUTPUT"
+          fi
+
   # 1. 按平台**原生**编译二进制，产出 tarball（直接下载 + 供 Docker 镜像用）。
   #
-  #    不在镜像里编译：buildx 多架构会把 arm64 丢给 QEMU，sqlx / aws-sdk 能编到 40 分钟以上。
+  #    不在镜像里编译：buildx 多架构会把 arm64 丢给 QEMU，sqlx 这种重依赖能编到 40 分钟以上。
   build-binaries:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
@@ -55,38 +73,30 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # 2. 用 Linux 二进制构建并推送多架构镜像（ghcr.io）。
-  docker:
+  # 2a/2b. 分架构原生构建镜像，**不用 QEMU**（与 warp-hub-web / wist-field-web 同一套做法）。
+  #   镜像本身只做 apt-get + COPY 预编译二进制，但 QEMU 下 apt-get 依然能把一次发布
+  #   拖到 30 分钟以上；原生 runner 各跑一次只要一两分钟。
+  docker-amd64:
+    name: Docker image (linux/amd64)
     needs: [build-binaries]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
-    # TCR 是**可选**的国内镜像源：没配 secrets 就只推 ghcr。
-    # 不能把 `secrets.*` 直接写进 `if`（GitHub 不暴露给 job/step 的 if 表达式），
-    # 所以先落到 env，再用 `env.TCR_USERNAME != ''` 判断。
-    env:
-      TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
-      TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: warp-hub-ctrl-*-linux-gnu
+          name: warp-hub-ctrl-x86_64-unknown-linux-gnu
           path: staged
-          merge-multiple: true
 
-      - name: Stage binaries for docker build
+      - name: Stage binary for docker build
         run: |
           set -euo pipefail
-          mkdir -p docker/amd64 docker/arm64
+          mkdir -p docker/amd64
           tar -xzf "staged/warp-hub-ctrl-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz" -C docker/amd64
-          tar -xzf "staged/warp-hub-ctrl-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz" -C docker/arm64
-          ls -R docker/amd64 docker/arm64
-
-      - uses: docker/setup-qemu-action@v3
+          ls -l docker/amd64
 
       - uses: docker/setup-buildx-action@v3
 
@@ -97,49 +107,331 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 国内镜像源（腾讯云 TCR）：国内服务器拉 ghcr.io 很慢，客户端改用 TCR 地址。
-      # 凭据在 TCR 控制台生成（访问凭证，需 push 权限），存 GitHub Secrets：
-      # TCR_USERNAME / TCR_PASSWORD；仓库也要先在 TCR 控制台建好（namespace `cloud`）。
-      # 没配就跳过：ghcr 是必需源，TCR 是可选源。
-      - name: Login to TCR
-        if: env.TCR_USERNAME != '' && env.TCR_PASSWORD != ''
+      - name: Build and push to ghcr by digest
+        id: ghcr
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          platforms: linux/amd64
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,push=true
+          cache-from: type=gha,scope=warp-hub-ctrl-amd64
+          cache-to: type=gha,mode=max,scope=warp-hub-ctrl-amd64
+
+      - name: Export digest
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          ghcr="${{ steps.ghcr.outputs.digest }}"
+          [ -n "${ghcr}" ] || { echo "::error::build-push 没有返回 digest"; exit 1; }
+          printf '%s' "${ghcr#sha256:}" > /tmp/digests/ghcr-amd64
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-amd64
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-arm64:
+    name: Docker image (linux/arm64)
+    needs: [build-binaries]
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: warp-hub-ctrl-aarch64-unknown-linux-gnu
+          path: staged
+
+      - name: Stage binary for docker build
+        run: |
+          set -euo pipefail
+          mkdir -p docker/arm64
+          tar -xzf "staged/warp-hub-ctrl-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz" -C docker/arm64
+          ls -l docker/arm64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
         uses: docker/login-action@v3
         with:
-          registry: dy-sec.tencentcloudcr.com
-          username: ${{ env.TCR_USERNAME }}
-          password: ${{ env.TCR_PASSWORD }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push to ghcr by digest
+        id: ghcr
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          platforms: linux/arm64
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,push=true
+          cache-from: type=gha,scope=warp-hub-ctrl-arm64
+          cache-to: type=gha,mode=max,scope=warp-hub-ctrl-arm64
+
+      - name: Export digest
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          ghcr="${{ steps.ghcr.outputs.digest }}"
+          [ -n "${ghcr}" ] || { echo "::error::build-push 没有返回 digest"; exit 1; }
+          printf '%s' "${ghcr#sha256:}" > /tmp/digests/ghcr-arm64
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-arm64
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # 2c. 合并两个架构的 digest → 多架构 manifest（只写 manifest，不搬层）。
+  docker-manifest:
+    name: Compose multi-arch manifest
+    needs: [docker-amd64, docker-arm64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digests-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Compute image tags
         id: meta
         run: |
           # 预发布 tag 只推该 tag，**不覆盖 :latest**。
-          # 配了 TCR 凭据时两个源同进退：客户端只选一个地址，不该出现“一边有一边没有”。
-          tcr="dy-sec.tencentcloudcr.com/cloud/${{ github.event.repository.name }}"
-          tags="ghcr.io/${{ github.repository }}:${{ github.ref_name }}"
-          if [ -n "${TCR_USERNAME}" ] && [ -n "${TCR_PASSWORD}" ]; then
-            tags="$(printf '%s\n%s' "$tags" "$tcr:${{ github.ref_name }}")"
-          fi
+          ghcr="ghcr.io/${{ github.repository }}"
+          ghcr_tags="${ghcr}:${{ github.ref_name }}"
           case "${{ github.ref_name }}" in
-            *-*)
-              ;;
-            *)
-              tags="$(printf '%s\n%s' "$tags" "ghcr.io/${{ github.repository }}:latest")"
-              if [ -n "${TCR_USERNAME}" ] && [ -n "${TCR_PASSWORD}" ]; then
-                tags="$(printf '%s\n%s' "$tags" "$tcr:latest")"
-              fi
-              ;;
+            *-*) ;;
+            *) ghcr_tags="$(printf '%s\n%s' "$ghcr_tags" "$ghcr:latest")" ;;
           esac
-          printf 'tags<<__EOF__\n%s\n__EOF__\n' "$tags" >> "$GITHUB_OUTPUT"
+          printf 'ghcr_tags<<__EOF__\n%s\n__EOF__\n' "$ghcr_tags" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push
+      - name: Verify per-arch digests
+        run: |
+          set -euo pipefail
+          ghcr="ghcr.io/${{ github.repository }}"
+          for f in /tmp/digests/ghcr-*; do
+            docker buildx imagetools inspect "${ghcr}@sha256:$(cat "$f")" > /dev/null
+          done
+          [ "$(find /tmp/digests -name 'ghcr-*' | wc -l | tr -d ' ')" -eq 2 ] || { echo "::error::期望 2 个 ghcr digest"; exit 1; }
+
+      - name: Create ghcr multi-arch manifest
+        env:
+          TAGS: ${{ steps.meta.outputs.ghcr_tags }}
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && args+=(-t "$tag")
+          done <<< "$TAGS"
+          sources=()
+          for f in /tmp/digests/ghcr-*; do
+            sources+=("ghcr.io/${{ github.repository }}@sha256:$(cat "$f")")
+          done
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && docker buildx imagetools inspect "$tag"
+          done <<< "$TAGS"
+
+  # 3a/3b/3c. 可选：同一 tag 同步到腾讯云 TCR（国内镜像源）。
+  #   与 ghcr 完全并行、互不阻塞：TCR 推送偶尔要 8~10 分钟，失败也只影响它自己。
+  tcr-amd64:
+    name: TCR (linux/amd64)
+    needs: [gate, build-binaries]
+    if: needs.gate.outputs.tcr == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: warp-hub-ctrl-x86_64-unknown-linux-gnu
+          path: staged
+
+      - name: Stage binary for docker build
+        run: |
+          set -euo pipefail
+          mkdir -p docker/amd64
+          tar -xzf "staged/warp-hub-ctrl-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz" -C docker/amd64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to TCR
+        uses: docker/login-action@v3
+        with:
+          registry: dy-sec.tencentcloudcr.com
+          username: ${{ secrets.TCR_USERNAME }}
+          password: ${{ secrets.TCR_PASSWORD }}
+
+      - name: Build and push to TCR by digest
+        id: tcr
         uses: docker/build-push-action@v6
         with:
           context: docker
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
+          outputs: type=image,name=dy-sec.tencentcloudcr.com/cloud/${{ github.event.repository.name }},push-by-digest=true,push=true
+          cache-from: type=gha,scope=warp-hub-ctrl-amd64
+          cache-to: type=gha,mode=max,scope=warp-hub-ctrl-amd64
 
-  # 3. tarball 发到 GitHub Release。
+      - name: Export digest
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          tcr="${{ steps.tcr.outputs.digest }}"
+          [ -n "${tcr}" ] || { echo "::error::build-push 没有返回 digest"; exit 1; }
+          printf '%s' "${tcr#sha256:}" > /tmp/digests/tcr-amd64
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tcr-digests-amd64
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  tcr-arm64:
+    name: TCR (linux/arm64)
+    needs: [gate, build-binaries]
+    if: needs.gate.outputs.tcr == 'true'
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: warp-hub-ctrl-aarch64-unknown-linux-gnu
+          path: staged
+
+      - name: Stage binary for docker build
+        run: |
+          set -euo pipefail
+          mkdir -p docker/arm64
+          tar -xzf "staged/warp-hub-ctrl-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz" -C docker/arm64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to TCR
+        uses: docker/login-action@v3
+        with:
+          registry: dy-sec.tencentcloudcr.com
+          username: ${{ secrets.TCR_USERNAME }}
+          password: ${{ secrets.TCR_PASSWORD }}
+
+      - name: Build and push to TCR by digest
+        id: tcr
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          platforms: linux/arm64
+          outputs: type=image,name=dy-sec.tencentcloudcr.com/cloud/${{ github.event.repository.name }},push-by-digest=true,push=true
+          cache-from: type=gha,scope=warp-hub-ctrl-arm64
+          cache-to: type=gha,mode=max,scope=warp-hub-ctrl-arm64
+
+      - name: Export digest
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          tcr="${{ steps.tcr.outputs.digest }}"
+          [ -n "${tcr}" ] || { echo "::error::build-push 没有返回 digest"; exit 1; }
+          printf '%s' "${tcr#sha256:}" > /tmp/digests/tcr-arm64
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tcr-digests-arm64
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  tcr-manifest:
+    name: TCR multi-arch manifest
+    needs: [gate, tcr-amd64, tcr-arm64]
+    if: needs.gate.outputs.tcr == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tcr-digests-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to TCR
+        uses: docker/login-action@v3
+        with:
+          registry: dy-sec.tencentcloudcr.com
+          username: ${{ secrets.TCR_USERNAME }}
+          password: ${{ secrets.TCR_PASSWORD }}
+
+      - name: Compute image tags
+        id: meta
+        run: |
+          tcr="dy-sec.tencentcloudcr.com/cloud/${{ github.event.repository.name }}"
+          tcr_tags="${tcr}:${{ github.ref_name }}"
+          case "${{ github.ref_name }}" in
+            *-*) ;;
+            *) tcr_tags="$(printf '%s\n%s' "$tcr_tags" "$tcr:latest")" ;;
+          esac
+          printf 'tcr_tags<<__EOF__\n%s\n__EOF__\n' "$tcr_tags" >> "$GITHUB_OUTPUT"
+
+      - name: Verify per-arch digests
+        run: |
+          set -euo pipefail
+          tcr="dy-sec.tencentcloudcr.com/cloud/${{ github.event.repository.name }}"
+          for f in /tmp/digests/tcr-*; do
+            docker buildx imagetools inspect "${tcr}@sha256:$(cat "$f")" > /dev/null
+          done
+          [ "$(find /tmp/digests -name 'tcr-*' | wc -l | tr -d ' ')" -eq 2 ] || { echo "::error::期望 2 个 TCR digest"; exit 1; }
+
+      - name: Create TCR multi-arch manifest
+        env:
+          TAGS: ${{ steps.meta.outputs.tcr_tags }}
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && args+=(-t "$tag")
+          done <<< "$TAGS"
+          sources=()
+          for f in /tmp/digests/tcr-*; do
+            sources+=("dy-sec.tencentcloudcr.com/cloud/${{ github.event.repository.name }}@sha256:$(cat "$f")")
+          done
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && docker buildx imagetools inspect "$tag"
+          done <<< "$TAGS"
+
+  # 4. tarball 发到 GitHub Release。
   release:
     needs: [build-binaries]
     runs-on: ubuntu-24.04
