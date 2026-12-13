@@ -1620,6 +1620,19 @@ async fn api_self_check(
         })),
     }
 
+    // 不存在 / 不在范围 → 404：证明「鉴权已过、路由也通」，与 401 区分开。
+    self_check_row(
+        &mut results,
+        &client,
+        "not_found",
+        "不存在的组件（鉴权已过）",
+        &base,
+        "/open/v1/components/__warp_hub_self_check__/downloads",
+        Some(&token),
+        404,
+    )
+    .await;
+
     self_check_row(
         &mut results,
         &client,
