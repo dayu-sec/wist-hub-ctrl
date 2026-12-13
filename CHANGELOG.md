@@ -22,6 +22,25 @@
 - 开放面**不接受** break-glass 口令（它只属于管理面的应急入口）。
 - `/api/meta` 只列管理接口，并附开放面的展示视图；开放面自述在 `/open/v1/meta`。
 
+### 新增（接口展示与验证，对齐 `doc/api-display`）
+
+- 服务端输出 **OpenAPI 3.1**（开放面）：`GET /api/api-status` 一次性返回探活结果 + spec；
+  控制台只渲染，不维护第二份路径表。spec 里的路径由一致性测试钉住。
+- **被动探活**（服务端发起，不依赖浏览器）：`listener / 路由`（`/open/v1/version`）、
+  **鉴权闸**（不带令牌 → 401）、**对外 TLS**（系统信任链 + 主机名；没配地址 →
+  `not_configured`，`http://` → `unavailable`）。
+- **主动自检**：`POST /api/api-self-check { token? }` —— 只收令牌、不接受 URL / 方法；
+  固定调用 meta / downloads / 无令牌基线 / listener，返回 `expect / http_status / ok /
+  latency_ms / detail`（`ok: null` = 跳过），响应体截断 4KB。
+- 新增匿名 `GET /open/v1/version`（只回服务名 / 版本 / 面名），供探活确认 listener 与路由。
+
+### 新增（开放面入口与探活）
+
+- `[open].public_base_url` 允许只写主机名（`hub.dev.wist.lab`），运行时按 `https://` 补；
+  末尾 `/` 归一。
+- `[open].probe_ca_file`：对外 TLS 探活的额外信任锚（自签 / 私有 CA 的入口用），
+  **只信这一把 CA**，不是“接受任意证书”。
+
 ### 兼容性
 
 - 外部如果直接用 `/api/components...` 拿包，需要迁到 `/open/v1/...`（管理面那三个接口保留给控制台）。

@@ -21,6 +21,7 @@
 | blob 级幂等（目标 `HEAD` 跳过）、流式上传（不在本地落整镜像） | ✅ |
 | tag 最后写；digest 不一致按失败 | ✅ |
 | 账本：PG（`hub_run` / `hub_target` / `hub_blob` / `hub_object`） | ✅ |
+| 管理面「接口可用性」：`GET /api/api-status`（探活 + OpenAPI）、`POST /api/api-self-check`（固定列表回环自检） | ✅ |
 | CLI：`plan` / `sync` / `status` / `package` / `poll`；`serve` 起**两个监听**：管理面（`/livez`、`/healthz`、`/metrics`、`/api/syncs`、`/api/syncs/{id}`、`/api/targets`、`/api/storages`、`/api/meta`、`POST /api/sources`、`GET /api/sources/{component}/artifacts`、`GET /api/components`、`GET /api/components/{component}/downloads`、`GET /api/downloads/{component}/{version}/{file}`）与开放面（`/open/v1/meta`、`/open/v1/components/{component}/downloads`、`/open/v1/download/{component}/{version}/{file}`） | ✅ |
 | 源 tag 被移动 / 目标 tag 冲突 → 默认拒绝，`--force` 才覆盖 | ✅ |
 | **定时轮询**（`[poller]`，默认 60s 查 `tags/list`，账本去重） | ✅ |
@@ -257,8 +258,10 @@ listen_addr = "0.0.0.0:19301"
 required_roles = ["download"]
 # 管理角色也能用开放面（控制台展示下载地址需要）。
 allow_admin = true
-# 对外基址；不配时只返回相对路径。
+# 对外基址（只写主机名也行，运行时补 https://）；不配时只返回相对路径。
 # public_base_url = "https://dl.example.com"
+# 对外 TLS 探活的额外信任锚：自签 / 私有 CA 的入口只信这一把（不是「接受任意证书」）。
+# probe_ca_file = "/certs/public/web-ca.crt.pem"
 ```
 
 在 warp-hub 主机、栈根目录跑接入命令（地址由 cred 侧登记，不接受命令行参数）：

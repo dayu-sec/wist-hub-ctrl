@@ -22,9 +22,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::{Duration, Utc};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::config::Source;
+use crate::config::{OpenConfig, Source};
 use crate::config_store::{ConfigStore, SourceAddError};
 use crate::credentials::{Caller, ComponentScope, CredentialRuntime, VerifyError};
 use crate::github::Github;
@@ -59,6 +59,8 @@ pub fn admin_router(state: AppState) -> axum::Router {
         .route("/api/components", get(list_components))
         .route("/api/storages", get(list_storages))
         .route("/api/meta", get(api_meta))
+        .route("/api/api-status", get(api_status))
+        .route("/api/api-self-check", post(api_self_check))
         .route(
             "/api/components/{component}/downloads",
             get(component_downloads),
@@ -96,6 +98,8 @@ pub fn open_router(state: AppState) -> axum::Router {
         ));
     axum::Router::new()
         .route("/livez", get(livez))
+        // 探活的 listener/路由项：匿名，只回服务名与版本（不泄露业务数据）。
+        .route("/open/v1/version", get(open_version))
         .merge(protected)
         .with_state(state)
 }
@@ -105,10 +109,31 @@ async fn livez() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok" }))
 }
 
+/// 开放面的 listener / 路由探活项（匿名）：证明 listener、路由前缀、TLS 可达。
+async fn open_version() -> Json<serde_json::Value> {
+    Json(json!({
+        "service": "warp-hub",
+        "surface": "open",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// 发起自检的人用的令牌（中间件注入，**不落日志**）。
+#[derive(Clone)]
+pub struct AuthToken(pub String);
+
 /// 管理面中间件：默认拒绝。
-async fn require_admin(State(state): State<AppState>, request: Request, next: Next) -> Response {
+async fn require_admin(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let token = wist_auth::bearer_token(request.headers()).map(str::to_string);
     if let Err(response) = authorize(&state, request.headers()) {
         return *response;
+    }
+    if let Some(token) = token {
+        request.extensions_mut().insert(AuthToken(token));
     }
     next.run(request).await
 }
@@ -1106,6 +1131,436 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Box<Response>>
     )))
 }
 
+// ── 接口展示与验证（doc/api-display）──────────────────────────────────────
+//
+// 控制台只打管理面：`/api/api-status` 一次拿到探活结果 + OpenAPI；
+// `/api/api-self-check` 用一把令牌做**固定列表**的回环真实调用（不是通用代理）。
+
+fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+/// 监听地址 → 回环基地址（`0.0.0.0` / `[::]` 改写成 `127.0.0.1`）。
+fn loopback_base(listen: &str) -> String {
+    let (host, port) = listen.rsplit_once(':').unwrap_or((listen, "19301"));
+    let host = match host.trim_matches(['[', ']']) {
+        "" | "0.0.0.0" | "::" => "127.0.0.1",
+        other => other,
+    };
+    format!("http://{host}:{port}")
+}
+
+fn probe_client(no_proxy: bool, timeout_ms: u64, ca_file: Option<&str>) -> Option<reqwest::Client> {
+    let mut builder =
+        reqwest::Client::builder().timeout(std::time::Duration::from_millis(timeout_ms));
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    if let Some(path) = ca_file {
+        // 只追加这一把 CA；不是「接受任意证书」。
+        match std::fs::read(path) {
+            Ok(pem) => match reqwest::Certificate::from_pem(&pem) {
+                Ok(cert) => builder = builder.add_root_certificate(cert),
+                Err(err) => log::warn!("probe CA {path}: parse failed: {err}"),
+            },
+            Err(err) => log::warn!("probe CA {path}: read failed: {err}"),
+        }
+    }
+    builder.build().ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_row(
+    id: &str,
+    label: &str,
+    covers: &str,
+    url: &str,
+    status: &str,
+    latency_ms: i64,
+    detail: String,
+    checked_at_ms: i64,
+) -> Value {
+    json!({
+        "id": id,
+        "label": label,
+        "covers": covers,
+        "url": url,
+        "status": status,
+        "latency_ms": latency_ms,
+        "detail": detail,
+        "checked_at_ms": checked_at_ms,
+    })
+}
+
+/// 被动探活：listener / 鉴权闸 / 对外 TLS。不需要业务令牌。
+async fn probe_open_surface(open: &OpenConfig, checked_at_ms: i64) -> Vec<Value> {
+    let loopback = loopback_base(&open.listen_addr);
+    let mut rows = Vec::new();
+    let Some(client) = probe_client(true, 2500, None) else {
+        rows.push(probe_row(
+            "listener",
+            "listener / 路由",
+            "监听、路由前缀、HTTP 可达",
+            "",
+            "not_verified",
+            0,
+            "无法创建探活 HTTP 客户端".into(),
+            checked_at_ms,
+        ));
+        return rows;
+    };
+
+    // 1) listener + 路由前缀
+    let url = format!("{loopback}/open/v1/version");
+    let started = std::time::Instant::now();
+    let row = match client.get(&url).send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            probe_row(
+                "listener",
+                "listener / 路由",
+                "监听、路由前缀、HTTP 可达",
+                &url,
+                if status == 200 { "ok" } else { "unavailable" },
+                started.elapsed().as_millis() as i64,
+                format!("GET /open/v1/version → {status}（期望 200）"),
+                checked_at_ms,
+            )
+        }
+        Err(err) => probe_row(
+            "listener",
+            "listener / 路由",
+            "监听、路由前缀、HTTP 可达",
+            &url,
+            "unavailable",
+            started.elapsed().as_millis() as i64,
+            format!("GET /open/v1/version 失败：{err}"),
+            checked_at_ms,
+        ),
+    };
+    rows.push(row);
+
+    // 2) 鉴权闸：受保护路由不带令牌必须是 401
+    let url = format!("{loopback}/open/v1/meta");
+    let started = std::time::Instant::now();
+    let row = match client.get(&url).send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            probe_row(
+                "auth_gate",
+                "鉴权闸",
+                "受保护路由不带令牌时返回 401",
+                &url,
+                if status == 401 { "ok" } else { "unavailable" },
+                started.elapsed().as_millis() as i64,
+                format!("GET /open/v1/meta（无令牌）→ {status}（期望 401）"),
+                checked_at_ms,
+            )
+        }
+        Err(err) => probe_row(
+            "auth_gate",
+            "鉴权闸",
+            "受保护路由不带令牌时返回 401",
+            &url,
+            "unavailable",
+            started.elapsed().as_millis() as i64,
+            format!("GET /open/v1/meta 失败：{err}"),
+            checked_at_ms,
+        ),
+    };
+    rows.push(row);
+
+    // 3) 对外 TLS：没配地址 / 明文 / 真实验证
+    match open.base_url().as_deref() {
+        None => rows.push(probe_row(
+            "api_tls",
+            "对外 TLS 证书",
+            "证书链 / 主机名 / 到期时间",
+            "",
+            "not_configured",
+            0,
+            "没有配置 [open].public_base_url：调用方拿不到可拼的对外地址".into(),
+            checked_at_ms,
+        )),
+        Some(base) if base.starts_with("http://") => rows.push(probe_row(
+            "api_tls",
+            "对外 TLS 证书",
+            "证书链 / 主机名 / 到期时间",
+            base,
+            "unavailable",
+            0,
+            "对外地址是 http://：令牌会明文传输".into(),
+            checked_at_ms,
+        )),
+        Some(base) => {
+            let url = format!("{}/open/v1/version", base.trim_end_matches('/'));
+            let started = std::time::Instant::now();
+            let row = match probe_client(false, 3000, open.probe_ca_file.as_deref()) {
+                None => probe_row(
+                    "api_tls",
+                    "对外 TLS 证书",
+                    "证书链 / 主机名 / 到期时间",
+                    &url,
+                    "not_verified",
+                    0,
+                    "无法创建 TLS 校验客户端".into(),
+                    checked_at_ms,
+                ),
+                Some(tls) => match tls.get(&url).send().await {
+                    Ok(response) => {
+                        let status = response.status().as_u16();
+                        probe_row(
+                            "api_tls",
+                            "对外 TLS 证书",
+                            "证书链 / 主机名 / 到期时间",
+                            &url,
+                            if status == 200 { "ok" } else { "unavailable" },
+                            started.elapsed().as_millis() as i64,
+                            format!(
+                                "用系统信任链访问 {url} → {status}（证书链与主机名校验通过；到期时间请看入口证书）"
+                            ),
+                            checked_at_ms,
+                        )
+                    }
+                    Err(err) => {
+                        let text = err.to_string();
+                        let detail = if text.contains("certificate") || text.contains("tls") {
+                            format!("证书校验失败：{text}")
+                        } else {
+                            format!("连接失败：{text}")
+                        };
+                        probe_row(
+                            "api_tls",
+                            "对外 TLS 证书",
+                            "证书链 / 主机名 / 到期时间",
+                            &url,
+                            "unavailable",
+                            started.elapsed().as_millis() as i64,
+                            detail,
+                            checked_at_ms,
+                        )
+                    }
+                },
+            };
+            rows.push(row);
+        }
+    }
+
+    rows
+}
+
+/// 控制台只打这一个接口：探活结果 + OpenAPI（唯一真源）。
+async fn api_status(State(state): State<AppState>) -> Response {
+    let config = state.config.current();
+    let open = config.open.as_ref();
+    let checked_at_ms = now_ms();
+    let base_url = open.and_then(|open| open.base_url());
+    let openapi = crate::openapi::open_surface(env!("CARGO_PKG_VERSION"), base_url.as_deref());
+    let interfaces = match open {
+        Some(open) => probe_open_surface(open, checked_at_ms).await,
+        None => Vec::new(),
+    };
+    Json(json!({
+        "enabled": open.is_some(),
+        "listen_addr": open.map(|open| open.listen_addr.clone()),
+        "base_url": base_url,
+        "credentials_enabled": state.credentials.is_some(),
+        "required_roles": open.map(|open| open.required_roles.clone()).unwrap_or_default(),
+        "checked_at_ms": checked_at_ms,
+        "interfaces": interfaces,
+        "openapi": openapi,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelfCheckRequest {
+    /// 被验证的令牌；留空 = 用发起自检的人自己的令牌。
+    #[serde(default)]
+    token: Option<String>,
+}
+
+fn truncate_body(text: &str) -> (Value, bool) {
+    const LIMIT: usize = 4096;
+    let truncated = text.len() > LIMIT;
+    let mut end = text.len().min(LIMIT);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &text[..end];
+    let body =
+        serde_json::from_str::<Value>(slice).unwrap_or_else(|_| Value::String(slice.to_string()));
+    (body, truncated)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn self_check_row(
+    results: &mut Vec<Value>,
+    client: &reqwest::Client,
+    id: &str,
+    label: &str,
+    base: &str,
+    path: &str,
+    token: Option<&str>,
+    expect: u16,
+) {
+    let url = format!("{base}{path}");
+    let started = std::time::Instant::now();
+    let mut request = client.get(&url);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    match request.send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let text = response.text().await.unwrap_or_default();
+            let (body, truncated) = truncate_body(&text);
+            let mut row = json!({
+                "id": id,
+                "label": label,
+                "method": "GET",
+                "path": path,
+                "expect": expect,
+                "http_status": status,
+                "ok": status == expect,
+                "latency_ms": started.elapsed().as_millis() as i64,
+                "detail": format!("GET {path} → {status}（期望 {expect}）"),
+                "body": body,
+            });
+            if truncated {
+                row["body_truncated"] = json!(true);
+            }
+            results.push(row);
+        }
+        Err(err) => results.push(json!({
+            "id": id,
+            "label": label,
+            "method": "GET",
+            "path": path,
+            "expect": expect,
+            "http_status": Value::Null,
+            "ok": false,
+            "latency_ms": started.elapsed().as_millis() as i64,
+            "detail": format!("GET {path} 失败：{err}"),
+        })),
+    }
+}
+
+/// 用一把令牌做回环真实调用。**固定列表**，不接受 URL / 方法。
+async fn api_self_check(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthToken>,
+    body: Option<Json<SelfCheckRequest>>,
+) -> Response {
+    let config = state.config.current();
+    let Some(open) = config.open.as_ref() else {
+        return Json(json!({
+            "enabled": false,
+            "checked_at_ms": now_ms(),
+            "results": [],
+        }))
+        .into_response();
+    };
+    let token = body
+        .and_then(|Json(body)| body.token)
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+        .unwrap_or(auth.0);
+    if token.is_empty()
+        || token.len() > 512
+        || !token.is_ascii()
+        || token.chars().any(char::is_whitespace)
+    {
+        return bad_request(
+            "invalid_token_shape",
+            "token 必须是非空 ASCII、无空白、长度 <= 512",
+        );
+    }
+
+    let base = loopback_base(&open.listen_addr);
+    let Some(client) = probe_client(true, 2500, None) else {
+        return server_error("probe_unavailable", "无法创建自检 HTTP 客户端");
+    };
+    let mut results = Vec::new();
+
+    self_check_row(
+        &mut results,
+        &client,
+        "meta",
+        "开放面自述",
+        &base,
+        "/open/v1/meta",
+        Some(&token),
+        200,
+    )
+    .await;
+
+    match config.sources.first() {
+        Some(source) => {
+            let path = format!(
+                "/open/v1/components/{}/downloads?version=v0.0.0",
+                encode_segment(&source.component)
+            );
+            self_check_row(
+                &mut results,
+                &client,
+                "downloads",
+                "组件下载地址",
+                &base,
+                &path,
+                Some(&token),
+                200,
+            )
+            .await;
+        }
+        None => results.push(json!({
+            "id": "downloads",
+            "label": "组件下载地址",
+            "method": "GET",
+            "path": "/open/v1/components/{component}/downloads",
+            "expect": 200,
+            "http_status": Value::Null,
+            "ok": Value::Null,
+            "latency_ms": 0,
+            "detail": "没有配置任何源，跳过",
+        })),
+    }
+
+    self_check_row(
+        &mut results,
+        &client,
+        "baseline",
+        "鉴权闸（无令牌）",
+        &base,
+        "/open/v1/meta",
+        None,
+        401,
+    )
+    .await;
+    self_check_row(
+        &mut results,
+        &client,
+        "listener",
+        "listener / 路由（匿名）",
+        &base,
+        "/open/v1/version",
+        None,
+        200,
+    )
+    .await;
+
+    Json(json!({
+        "enabled": true,
+        "checked_at_ms": now_ms(),
+        "listen_addr": open.listen_addr,
+        "base_url": open.public_base_url,
+        "required_roles": open.required_roles,
+        "results": results,
+    }))
+    .into_response()
+}
+
 fn server_error(code: &str, message: &str) -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1217,6 +1672,39 @@ namespace = "cloud"
         let response = app
             .clone()
             .oneshot(builder.body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .expect("body")
+            .to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn post_json(
+        app: &axum::Router,
+        uri: &str,
+        bearer: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                builder
+                    .body(Body::from(serde_json::to_vec(&body).expect("json")))
+                    .expect("request"),
+            )
             .await
             .expect("response");
         let status = response.status();
@@ -1400,5 +1888,143 @@ repository = "dayu-sec/wist-field-api"
                 .all(|path| path.starts_with("/open/v1") || *path == "/livez"),
             "{paths:?}"
         );
+    }
+
+    #[test]
+    fn openapi_declares_exactly_the_open_routes() {
+        let mut routes = crate::openapi::declared_routes();
+        routes.sort();
+        let mut expected = vec![
+            (
+                "GET".to_string(),
+                "/open/v1/components/{component}/downloads".to_string(),
+            ),
+            (
+                "GET".to_string(),
+                "/open/v1/download/{component}/{version}/{file}".to_string(),
+            ),
+            ("GET".to_string(), "/open/v1/meta".to_string()),
+            ("GET".to_string(), "/open/v1/version".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(routes, expected);
+    }
+
+    #[tokio::test]
+    async fn api_status_needs_a_token_and_returns_the_spec() {
+        let app = admin_app("status", "wcr-admin", &["admin"]).await;
+        let (status, body) = get(&app, "/api/api-status", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+        let (status, body) = get(&app, "/api/api-status", Some("wcr-admin")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], false);
+        assert!(body["interfaces"].as_array().unwrap().is_empty());
+        assert_eq!(body["openapi"]["openapi"], "3.1.0");
+        assert_eq!(body["openapi"]["servers"][0]["url"], "https://<开放面地址>");
+        // 管理面接口绝不能出现在开放面 spec 里。
+        for path in body["openapi"]["paths"].as_object().unwrap().keys() {
+            assert!(path.starts_with("/open/v1"), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn self_check_reports_disabled_when_open_is_absent() {
+        let app = admin_app("selfcheck", "wcr-admin", &["admin"]).await;
+        let (status, body) =
+            post_json(&app, "/api/api-self-check", Some("wcr-admin"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], false);
+        assert!(body["results"].as_array().unwrap().is_empty());
+    }
+
+    fn open_config_on(listen: &str) -> Config {
+        Config::parse_with(
+            &format!(
+                r#"
+[credentials]
+file = "./cred.toml"
+required_roles = ["admin"]
+
+[open]
+listen_addr = "{listen}"
+
+[[sources]]
+component = "wist-field-api"
+registry = "ghcr.io"
+repository = "dayu-sec/wist-field-api"
+"#
+            ),
+            &EnvDict::new(),
+        )
+        .expect("config")
+    }
+
+    #[tokio::test]
+    async fn api_status_probes_a_live_open_listener_and_self_check_calls_it() {
+        let peer = cred_tests::peer("probe");
+        cred_tests::register(&peer, cred_tests::entry("wcr-admin", "admin", &["admin"])).await;
+        cred_tests::register(
+            &peer,
+            cred_tests::scoped_entry("wcr-dl", "site", &["download"], &["wist-field-api"]),
+        )
+        .await;
+        let runtime = Arc::new(CredentialRuntime::for_tests(
+            peer,
+            vec!["admin".to_string()],
+        ));
+
+        // 开放面真的起在一个临时端口上。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let open_state = AppState {
+            config: Arc::new(ConfigStore::in_memory(open_config_on(&addr.to_string()))),
+            ledger: Arc::new(MemoryLedger::new()),
+            credentials: Some(runtime.clone()),
+        };
+        let open_app_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, open_router(open_state)).await;
+        });
+
+        // 管理面拿着同一个 runtime，[open] 指向刚起的端口。
+        let admin = router(AppState {
+            config: Arc::new(ConfigStore::in_memory(open_config_on(&addr.to_string()))),
+            ledger: Arc::new(MemoryLedger::new()),
+            credentials: Some(runtime),
+        });
+
+        let (status, body) = get(&admin, "/api/api-status", Some("wcr-admin")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], true);
+        let probes = body["interfaces"].as_array().expect("interfaces");
+        assert_eq!(probes.len(), 3, "{probes:?}");
+        assert_eq!(probes[0]["status"], "ok", "listener: {probes:?}");
+        assert_eq!(probes[1]["status"], "ok", "auth gate: {probes:?}");
+        assert_eq!(probes[2]["status"], "not_configured", "tls: {probes:?}");
+
+        let (status, body) =
+            post_json(&admin, "/api/api-self-check", Some("wcr-admin"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], true);
+        let results = body["results"].as_array().expect("results");
+        let ok = results
+            .iter()
+            .filter(|row| row["ok"] == json!(true))
+            .count();
+        assert_eq!(ok, results.len(), "{results:?}");
+
+        open_app_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn open_version_is_anonymous_and_carries_no_business_data() {
+        let app = open_app("wcr-dl", &["download"], Some(&["wist-field-api"])).await;
+        let (status, body) = get(&app, "/open/v1/version", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["surface"], "open");
+        assert!(body.get("components").is_none());
+        assert!(body.get("sources").is_none());
     }
 }

@@ -145,6 +145,12 @@ pub struct OpenConfig {
     /// 不配时只返回相对路径 `/open/v1/download/...`。
     #[serde(default)]
     pub public_base_url: Option<String>,
+    /// 对外 TLS 探活额外信任的 CA（PEM 路径，容器内）。
+    ///
+    /// 自签 / 私有 CA 的入口不可能出现在容器的系统根里；**只信这一把 CA**
+    /// （不是“接受任意证书”）。不配 = 只认系统根。
+    #[serde(default)]
+    pub probe_ca_file: Option<String>,
 }
 
 fn default_open_listen() -> String {
@@ -157,6 +163,24 @@ fn default_open_roles() -> Vec<String> {
 
 fn default_true() -> bool {
     true
+}
+
+impl OpenConfig {
+    /// 对外基址：**允许只写主机名**（`hub.dev.wist.lab`），缺 scheme 时按 `https://` 补。
+    ///
+    /// 现场值里写域名比写完整 URL 更不容易错；下游（OpenAPI `servers` / TLS 探活）
+    /// 都需要带 scheme 的绝对地址，所以在读取处归一，而不是要求每处调用方自己拼。
+    pub fn base_url(&self) -> Option<String> {
+        let raw = self.public_base_url.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if raw.contains("://") {
+            Some(raw.trim_end_matches('/').to_string())
+        } else {
+            Some(format!("https://{}", raw.trim_end_matches('/')))
+        }
+    }
 }
 
 /// 一个对象存储端点（P1：腾讯 COS / 阿里 OSS）。
@@ -666,6 +690,33 @@ fn load_sec_file(path: &Path) -> anyhow::Result<EnvDict> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_base_url_gets_a_scheme_when_only_a_host_is_given() {
+        let config = Config::parse_with(
+            r#"
+[open]
+public_base_url = "hub.dev.wist.lab"
+"#,
+            &EnvDict::new(),
+        )
+        .expect("config");
+        let open = config.open.expect("open");
+        assert_eq!(open.base_url().as_deref(), Some("https://hub.dev.wist.lab"));
+
+        let explicit = Config::parse_with(
+            r#"
+[open]
+public_base_url = "http://127.0.0.1:19301/"
+"#,
+            &EnvDict::new(),
+        )
+        .expect("config");
+        assert_eq!(
+            explicit.open.expect("open").base_url().as_deref(),
+            Some("http://127.0.0.1:19301")
+        );
+    }
 
     fn sample() -> &'static str {
         r#"
