@@ -8,10 +8,22 @@
 //! - [`oci`]：OCI Distribution API 最小客户端（manifest / blob / tag，流式转发）；
 //! - [`ledger`]：账本（PG；测试用内存）—— 可观测性与审计，不承担正确性；
 //! - [`sync`]：分发引擎（tag 最后写、blob 靠 HEAD 幂等、digest 判等）；
-//! - [`http`]：`/healthz`、`/metrics`、`/api/syncs`、`/api/targets`。
+//! - [`poller`]：定时轮询 `tags/list`，靠账本去重后自动触发分发；
+//! - [`github`] / [`cos`] / [`oss`] / [`store`] / [`packages`]：Release 包 → 对象存储
+//!   （P1：腾讯 COS、阿里 OSS）；
+//! - [`http`]：`/healthz`、`/metrics`、`/api/syncs`、`/api/targets`；
+//! - [`credentials`]：管理面访问凭据（`wist-cred` 的验证方 X）。
 
 pub mod config;
+pub mod config_store;
+pub mod cos;
+pub mod credentials;
+pub mod github;
 pub mod http;
 pub mod ledger;
 pub mod oci;
+pub mod oss;
+pub mod packages;
+pub mod poller;
+pub mod store;
 pub mod sync;

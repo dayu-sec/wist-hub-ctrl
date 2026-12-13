@@ -1,0 +1,280 @@
+//! 运行期配置：内存快照 + 覆盖层持久化。
+//!
+//! 为什么要可写：`warp-hub-web` 的「添加源」不能只改内存 —— 进程重启就丢了。
+//! 但直接改写主配置也不合适（主文件可能由部署工具管理、含 `${SEC_…}` 引用）。
+//!
+//! 所以写 **`<配置名>.d/<component>.toml`** 覆盖层（主配置同级目录）：
+//!
+//! - 一个源一个文件，新增/删除都是文件级操作；
+//! - `Config::load` 启动时把它合并回来；
+//! - 文件权限 0600（里面可能有人手写的凭据引用）。
+//!
+//! 写盘成功之后才替换内存快照：校验失败 / IO 失败时，运行中的配置不变。
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use crate::config::{Config, Source, overlay_dir};
+
+#[derive(Debug)]
+pub enum SourceAddError {
+    /// 组件名已存在。
+    Conflict(String),
+    /// 字段不合法 / 引用不存在的 storage 等。
+    Invalid(String),
+    /// 覆盖层写盘失败。
+    Persist(String),
+}
+
+impl std::fmt::Display for SourceAddError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(message) | Self::Invalid(message) | Self::Persist(message) => {
+                write!(f, "{message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SourceAddError {}
+
+pub struct ConfigStore {
+    /// 主配置路径；`None` = 纯内存（测试）。
+    path: Option<PathBuf>,
+    current: RwLock<Arc<Config>>,
+}
+
+impl ConfigStore {
+    pub fn new(path: PathBuf, config: Config) -> Self {
+        Self {
+            path: Some(path),
+            current: RwLock::new(Arc::new(config)),
+        }
+    }
+
+    /// 测试用：不落盘。
+    pub fn in_memory(config: Config) -> Self {
+        Self {
+            path: None,
+            current: RwLock::new(Arc::new(config)),
+        }
+    }
+
+    pub fn current(&self) -> Arc<Config> {
+        self.current.read().expect("config store poisoned").clone()
+    }
+
+    /// 新增一个源：校验 → 写覆盖层 → 替换内存快照。
+    pub fn add_source(&self, source: Source) -> Result<Arc<Config>, SourceAddError> {
+        validate_component_name(&source.component)?;
+        let mut guard = self.current.write().expect("config store poisoned");
+        let config = (**guard).clone();
+        if config.source(&source.component).is_some() {
+            return Err(SourceAddError::Conflict(format!(
+                "component {} already exists",
+                source.component
+            )));
+        }
+        let next = config
+            .with_added_source(source.clone())
+            .map_err(|err| SourceAddError::Invalid(err.to_string()))?;
+
+        if let Some(path) = &self.path {
+            persist_source(path, &source)
+                .map_err(|err| SourceAddError::Persist(format!("write overlay: {err}")))?;
+        }
+
+        let next = Arc::new(next);
+        *guard = next.clone();
+        Ok(next)
+    }
+}
+
+fn validate_component_name(name: &str) -> Result<(), SourceAddError> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(SourceAddError::Invalid(
+            "component must be 1..=128 characters".to_string(),
+        ));
+    }
+    if name.starts_with('.') || name == "." || name == ".." {
+        return Err(SourceAddError::Invalid(
+            "component cannot start with '.' or be a path segment".to_string(),
+        ));
+    }
+    if !name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(SourceAddError::Invalid(
+            "component may only contain ASCII letters, digits, '-', '_' and '.'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn persist_source(config_path: &Path, source: &Source) -> std::io::Result<()> {
+    let dir = overlay_dir(config_path);
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join(format!("{}.toml", source.component));
+    let tmp = dir.join(format!(".{}.toml.tmp", source.component));
+
+    let fragment = SourceFragment {
+        sources: vec![SourceRecord {
+            component: &source.component,
+            registry: &source.registry,
+            repository: &source.repository,
+            username: source.username.as_deref(),
+            password: source.password.as_deref(),
+            releases: source.releases,
+            storage: source.storage.as_deref(),
+        }],
+    };
+    let text = toml::to_string(&fragment).map_err(std::io::Error::other)?;
+    write_secure(&tmp, text.as_bytes())?;
+    std::fs::rename(&tmp, &file)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_secure(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(data)
+}
+
+#[cfg(not(unix))]
+fn write_secure(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, data)
+}
+
+#[derive(serde::Serialize)]
+struct SourceFragment<'a> {
+    sources: Vec<SourceRecord<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct SourceRecord<'a> {
+    component: &'a str,
+    registry: &'a str,
+    repository: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    username: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    password: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_false")]
+    releases: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage: Option<&'a [String]>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use orion_variate::vars::EnvDict;
+
+    fn base_config() -> Config {
+        Config::parse_with(
+            r#"
+[server]
+token = "test-token"
+
+[[sources]]
+component = "existing"
+registry = "ghcr.io"
+repository = "dayu-sec/existing"
+
+[[targets]]
+name = "tcr"
+registry = "example.invalid"
+namespace = "cloud"
+"#,
+            &EnvDict::new(),
+        )
+        .expect("config")
+    }
+
+    fn source(component: &str) -> Source {
+        Source {
+            component: component.to_string(),
+            registry: "ghcr.io".to_string(),
+            repository: format!("dayu-sec/{component}"),
+            username: None,
+            password: None,
+            releases: false,
+            storage: None,
+        }
+    }
+
+    #[test]
+    fn a_new_source_is_visible_immediately_and_reloaded_from_the_overlay() {
+        let dir = std::env::temp_dir().join(format!(
+            "warp-hub-store-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let config_path = dir.join("warp-hub-ctrl.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[server]
+token = "test-token"
+
+[[sources]]
+component = "existing"
+registry = "ghcr.io"
+repository = "dayu-sec/existing"
+
+[[targets]]
+name = "tcr"
+registry = "example.invalid"
+namespace = "cloud"
+"#,
+        )
+        .expect("write config");
+
+        let store = ConfigStore::new(config_path.clone(), base_config());
+        store.add_source(source("added")).expect("add source");
+        assert!(store.current().source("added").is_some());
+
+        let overlay = overlay_dir(&config_path).join("added.toml");
+        assert!(
+            overlay.is_file(),
+            "overlay file missing: {}",
+            overlay.display()
+        );
+        let text = std::fs::read_to_string(&overlay).expect("read overlay");
+        assert!(text.contains("[[sources]]"), "{text}");
+        assert!(text.contains("component = \"added\""), "{text}");
+
+        let reloaded = Config::load(&config_path).expect("reload config");
+        assert!(reloaded.source("added").is_some());
+        assert!(reloaded.source("existing").is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn duplicate_and_unsafe_components_are_rejected() {
+        let store = ConfigStore::in_memory(base_config());
+        let err = store.add_source(source("existing")).expect_err("duplicate");
+        assert!(matches!(err, SourceAddError::Conflict(_)), "{err}");
+
+        let err = store.add_source(source("../escape")).expect_err("unsafe");
+        assert!(matches!(err, SourceAddError::Invalid(_)), "{err}");
+    }
+}

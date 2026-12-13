@@ -12,19 +12,127 @@
 **CI 只产源；分发由这里做。** 一次 `sync` 把某个 tag 推到所有目标云，按 blob 断点续传，
 只用 digest 判等，tag 最后写。
 
-## 当前覆盖（P0）
+## 当前覆盖
 
 | 能力 | 状态 |
 |---|---|
 | 源：ghcr 镜像 tag → digest、index 树（多平台 + attestation） | ✅ |
-| 目标：任意 OCI Distribution registry（TCR / ACR / SWR / Harbor），固定凭据 | ✅ |
+| 目标：任意 OCI Distribution registry（P1 实测 TCR / ACR；SWR / Harbor / ECR 配置支持） | ✅ |
 | blob 级幂等（目标 `HEAD` 跳过）、流式上传（不在本地落整镜像） | ✅ |
 | tag 最后写；digest 不一致按失败 | ✅ |
-| 账本：PG（`hub_run` / `hub_target` / `hub_blob`） | ✅ |
-| CLI：`plan` / `sync` / `status`；`serve`（`/healthz`、`/metrics`、`/api/syncs`、`/api/targets`） | ✅ |
+| 账本：PG（`hub_run` / `hub_target` / `hub_blob` / `hub_object`） | ✅ |
+| CLI：`plan` / `sync` / `status` / `package` / `poll`；`serve`（`/healthz`、`/metrics`、`/api/syncs`、`/api/syncs/{id}`、`/api/targets`、`/api/storages`、`/api/meta`、`POST /api/sources`、`GET /api/sources/{component}/artifacts`、`GET /api/components`、`GET /api/components/{component}/downloads`、`GET /api/downloads/{component}/{version}/{file}`） | ✅ |
 | 源 tag 被移动 / 目标 tag 冲突 → 默认拒绝，`--force` 才覆盖 | ✅ |
-| Release assets（tar.gz）分发、定时轮询、web 控制台、ECR 临时凭据 | ⬜ P1 |
+| **定时轮询**（`[poller]`，默认 60s 查 `tags/list`，账本去重） | ✅ |
+| **「最新制品」**（`latest_only` + semver 排序，`-alpha` / `-beta` 照常分发） | ✅ |
+| **Release 包 → target.storage（腾讯 COS / 阿里 OSS）**（源上的 `releases`；HEAD 幂等） | ✅（OSS 待真机实测） |
+| ACR 实测 | ⬜ P1（设计稿 §4.7） |
+| web 控制台（`warp-hub-web`：总览矩阵 / 同步记录 / 详情 / 目标与源） | ✅ |
+| AWS ECR / S3、华为 SWR、自建 Harbor | ⬜ P2 |
 | pull-through 缓存、cosign 验签、旧版本 GC | ⬜ P2 |
+
+## 添加源（运行期）
+
+`warp-hub-web` 的「订阅的源 → 添加源」调用 `POST /api/sources`，把新源写到**覆盖层**：
+
+```text
+<配置名>.d/<component>.toml     # 0600；与主配置同级
+```
+
+例如：
+
+```text
+warp-hub/conf/sync-hub.toml
+warp-hub/conf/sync-hub.d/warp-parse.toml
+```
+
+- 不直接改写主配置（主文件可能由部署工具管理、含 `${SEC_…}` 引用）；
+- 写盘成功后才替换内存快照，校验 / IO 失败时运行中的配置不变；
+- `Config::load` 启动时合并该目录，**重启后仍在**；一个源一个文件，删除文件即移除；
+- 轮询每轮取一次配置快照，新源下一轮就参与发现，不用重启；
+- 覆盖层只合并 `[[sources]]`；目标云仍在 `[[targets]]` 里手工维护。
+
+请求体（只填仓库地址）：
+
+```json
+{ "repo": "https://github.com/dayu-sec/wist-field-api" }
+```
+
+ctrl 自动推导：
+
+| 字段 | 规则 |
+|---|---|
+| `component` | 仓库名（`wist-field-api`） |
+| `registry` / `repository` | `ghcr.io` / `owner/repo` |
+| `releases` | 配了 `[github] token` + 至少一个 target storage 时自动开；否则只同步镜像并在 `notes` 里说明 |
+| `storage` | 省略 = 全部 |
+
+`owner/repo`、`https://github.com/owner/repo`、`git@github.com:owner/repo.git` 都接受。
+分字段写法（`component` / `registry` / `repository` / `releases` / `storage` / 凭据）仍保留给高级用法；
+凭据请用 `${SEC_…}` 引用。重复组件回 409 `source_exists`，字段 / storage 校验失败回 400 `invalid_source`。
+
+源详情页用 `GET /api/sources/{component}/artifacts` 做 best-effort 探测：
+
+- 镜像：源 registry 的 `tags/list`，按 semver 排序后取最新 30 个；
+- 包：GitHub Releases（最近 10 个）及其 assets；
+- 两边独立失败，错误写进各自的 `error` / `release_error`，不影响另一个；
+- 只读，不触发同步、不写账本。
+
+## 接口自检
+
+`GET /api/meta` 由 ctrl 自述接口清单（方法 / 路径 / 说明 / 是否鉴权 / 探测方式 / 是否外部），
+`warp-hub-web` 的「接口自检」页直接渲染，不在前端维护第二份。
+
+WEB 会定期在浏览器里真实请求这些只看不写的接口：
+
+- 内部接口每 **30s**；GitHub / registry 外部接口每 **5 分钟**；
+- `POST /api/sources` 与需要具体文件的 `GET /api/downloads/...` 不自动探测；
+- 4xx 里的「无数据」类响应（`version_required` / `run_not_found` / `artifact_not_found` /
+  `source_not_found`）按可达处理；`401` / `5xx` 算失败。
+
+## 下载地址（API）
+
+```text
+GET /api/components
+     → { components: [{ component, image, releases, latest_version, latest_state, latest_at }] }
+
+GET /api/components/{component}/downloads?version=&expires=
+     → { component, version, expires_in,
+         images:   [{ target, reference, state, digest }],
+         packages: [{ storage, key, file, size, sha256, state, download_path, url, expires_at }] }
+
+# `packages[].storage` 是所属 target 的存储名（`[targets.storage]` 自动取 target 名）
+
+GET /api/downloads/{component}/{version}/{file}?storage=&expires=
+     → 302 Location: <现签的 GET URL>
+```
+
+- `version` 省略：取账本里该组件最近一次 run，再退到 `hub_object` 的最新版本；都没有回 400 `version_required`。
+- `images`：源镜像 + 各目标云 image reference（`registry/repository:version`），`state`/`digest` 来自该版本最近一次 run。
+- `packages`：`hub_object` 里 `ok` / `skipped` 的对象；`url` 是 COS / OSS 的**预签名 GET URL**，`download_path` 是稳定链接（每次访问重新签名）。
+- `expires` 默认 300s，夹在 30–3600s。
+- 三个接口都要求管理面令牌（`wist-cred` 签发的 `wcr_…`，或 `[server] token` 应急）；
+  预签名 `url` 本身在过期前可直接下载，不需要令牌。
+- 签名算法：COS v5、OSS V4；**OSS 预签名尚未在真实桶上验证**。
+
+### 对象存储地址与访问令牌
+
+```text
+GET /api/storages
+     → { storages: [{ name, target, kind, region, bucket, prefix, endpoint, has_credentials }] }
+```
+
+- 推荐挂在 target 下：`target` 是所属云，`name` 默认等于 target 名；顶层 `[[storage]]` 的
+  `target` 为 `null`（兼容写法）。
+
+- `endpoint` / `bucket` / `prefix` 是**地址**；`endpoint` 默认按云推导
+  （COS：`https://<bucket>.cos.<region>.myqcloud.com`，OSS：`https://<bucket>.oss-<region>.aliyuncs.com`）。
+- **访问令牌是 `packages[].access_token`**：一个短期的预签名 URL（`access_token_type = "presigned_url"`），
+  `url` 是同一个值；过期时间见 `expires_at`。
+- **不下发 `secret_id` / `secret_key`**。需要长期 AK/SK 的客户端，请在云上单独申请只读凭据；
+  hub 只发短期签名，避免把长期密钥散到站点。
+- 腾讯云的对象存储就是 **COS**（`kind = "cos"`），阿里云是 **OSS**（`kind = "oss"`）；
+  `s3` 只预留给未来的 AWS S3 / 其他 S3 兼容端点（P2），不用于腾讯。
 
 ## 快速开始
 
@@ -46,7 +154,17 @@ warp-hub-ctrl sync  --component wist-field-api --tag v0.8.0-alpha --target tcr
 # 最近记录
 warp-hub-ctrl status --limit 20
 
+# 把一个 tag 的 GitHub Release 资产同步到 target 存储（默认全部 target 存储）
+warp-hub-ctrl package --component wist-field-api --tag v0.8.0-alpha
+
+# 只推一个存储（可重复）
+warp-hub-ctrl package --component wist-field-api --tag v0.8.0-alpha --storage tx-cos
+
+# 跑一轮轮询（发现新 tag 并触发分发；给 systemd timer / 手工验证）
+warp-hub-ctrl poll
+
 # 管理面（`/healthz` 给编排，`/api/*` 给 warp-hub-web）
+# `[poller] enabled = true` 时同时跑后台轮询
 warp-hub-ctrl serve
 ```
 
@@ -73,7 +191,12 @@ SEC_WARP_HUB_DB_URL: postgres://warp_hub:...@pg:5432/warp_hub
 SEC_WARP_HUB_ADMIN_TOKEN: change-me
 SEC_TCR_USERNAME: "100000000001"
 SEC_TCR_PASSWORD: "..."
-SEC_GITHUB_TOKEN: "ghp_..."      # 私有镜源的 read:packages
+SEC_GITHUB_TOKEN: "ghp_..."      # 私有镜源 read:packages + Release contents:read
+# 包 → 腾讯 COS / 阿里 OSS（P1）
+SEC_TX_COS_SECRET_ID: "AKID..."
+SEC_TX_COS_SECRET_KEY: "..."
+SEC_ALI_OSS_ACCESS_KEY_ID: "LTAI..."
+SEC_ALI_OSS_ACCESS_KEY_SECRET: "..."
 ```
 
 ```yaml
@@ -88,7 +211,7 @@ tcr_password: "..."
 
 ## 可靠性（为什么不会"卡 28 分钟"）
 
-- 连接 10s、单次读 60s 上限：卡住就断，不无限等；
+- 连接 10s、单次读 300s 上限：卡住就断，不无限等（60s 会把跨境慢层误杀，见设计稿 §17）；
 - 单 blob 指数退避重试（1s→8s，4 次）；每次重试都重新开源的流；
 - 断点续传的事实来源是**目标端 HEAD**：重跑只补缺层，账本丢行也不影响正确性；
 - tag 在全部 blob 与子 manifest 到位后才写，中断不会留下"tag 在、层缺"；
@@ -101,14 +224,128 @@ cargo test                 # 进程内两个假 registry：index 树、tag 最�
 cargo test --no-default-features   # 内存账本（不依赖 PG）
 ```
 
+## 管理面鉴权（`wist-cred`）
+
+`warp-hub-ctrl` 是 wist-cred 的**验证方（X）**：cred 签发 token 并通过 mTLS 推送摘要，
+ctrl 只存 sha256，管理面按摘要验 token。机制与 `wist-center` / `wist-field-api` 一致。
+
+```toml
+[credentials]
+# 接入命令落的 cred.toml（identity + verify 都在里面）；不要把这些值再抄一遍。
+file = "./identity/hub/cred/cred.toml"
+# cred 推送摘要的 mTLS 监听。
+listen_addr = "0.0.0.0:3103"
+# 省略 = cred.toml 同目录的 credentials.json。
+# 相对路径按 cred.toml 所在目录解。
+# store_path = "credentials.json"
+# 进管理面需要的角色（命中一个即可）。
+required_roles = ["admin"]
+```
+
+在 warp-hub 主机、栈根目录跑接入命令（地址由 cred 侧登记，不接受命令行参数）：
+
+```bash
+curl -fsSLk 'https://cred.example.com:4444/enroll/wot_…/join.sh' \
+  | bash -s -- --dir './identity/hub/cred' --roles admin,read
+```
+
+- cred 侧登记的本服务名（`audience`）必须与 `cred.toml` 的 `[verify].audience` 一致；
+  收数地址是 `https://<warp-hub 主机>:3103/api/v1/internal/credentials`。
+- 启动期就把 TLS 建好：证书缺失 / 链不对**拒绝启动**，不留“只认凭据但 listener 起不来”的半启用状态。
+- 摘要表只落 sha256，不进 PG；撤销后重启不会复活。
+- `[server] token` 降级为 **break-glass**：cred 不可用 / 轮换期仍可用，命中打 `warn`。
+- 状态语义：没带 token → 401 `missing_token`；token 不认识 / 过期 / 撤销 → 401 `invalid_token`；
+  认证通过但角色不够 → **403** `admin_role_required`；摘要表读不了 → 500。
+- `/healthz` 的 `credentials` 字段（`enabled` / `audience` / `registered`）用来确认推送是否真到了；
+  `registered = 0` 先查 cred 侧的对端登记与收数地址。
+
 ## 安全
 
-- 管理面必须配 `[server] token`（`serve` 没有它拒绝启动），默认只绑回环；
+- 管理面必须配 `[credentials]` 或 `[server] token`（两者都没有时 `serve` 拒绝启动），默认只绑回环；
+- 支持 `admin` / `read` 等角色，`read` 能认证但进不了管理面（403），便于给看板发只读凭据；
 - `targets[].insecure` 只给内网自签用，日志会 warn；优先用 `ca_file`；
 - 不跑镜像、不执行仓里的脚本；只做 Digest 搬运。
 
 ## 后续
 
 - `warp-hub-web`：只读控制台（目标状态、逐层进度、失败原因）。
-- `warp-hub-stack`：`gops` 栈（ctrl + PG + web + 反代）。
-- P1：Release assets、定时轮询新 tag、按目标重试、ECR/ACR 凭据插件。
+- `warp-hub-stack`：`gops` 栈（ctrl + PG + web + 反代）已建立（0.1.0），
+  见 `../warp-hub-stack/README.md`；镜像由各仓 CI 推送，栈只发部署包。
+- P1：ACR 实测、站点下载面、按目标重试。
+
+## 轮询（默认触发方式）
+
+为什么不做 GitHub webhook：HK 主机只出不进，webhook 需要公网可达的接收端点（设计稿 §4.6）。
+
+```toml
+[poller]
+enabled = true            # serve 时后台轮询
+interval_secs = 60        # 低于 10 按 10 算
+tag_regex = "^v[0-9]"     # 可选；搜索式 regex
+latest_only = true        # 每个订阅项只搬 semver 最大的那个（含 alpha/beta）
+max_per_round = 5         # latest_only=false 时每轮最多搬几个
+# targets = ["tcr"]       # 可选；缺省全部分发
+stale_running_secs = 3600 # running 超过这个时间当崩溃遗留重跑
+```
+
+纪律：账本去重（`ok` 且源 digest 未变就跳过）；**失败不自动重试**（等人工 `sync` / `retry`，
+避免静默接受 tag 漂移）；`running` 超过 `stale_running_secs` 才当崩溃遗留重跑。
+
+「最新」按 semver 排序（`v1.10.0` > `v1.9.0`；`v1.11.0-beta` 也照常分发），解析不了的 tag 按字典序排在后面。
+需要回填历史版本时设 `latest_only = false` 并调大 `max_per_round`。
+
+## 包（GitHub Release → target 的对象存储，P1：腾讯 COS / 阿里 OSS）
+
+```toml
+[github]
+api = "https://api.github.com"
+token = "${SEC_GITHUB_TOKEN}"   # releases = true 时必须（未认证 API 只有 60 次/小时）
+
+[[sources]]
+component = "wist-field-api"
+registry = "ghcr.io"
+repository = "dayu-sec/wist-field-api"
+releases = true
+storage = ["txc", "acr"]   # 选 target 的包存储；省略 = 全部 target 存储
+
+# 腾讯云 target：镜像去 TCR，包落 COS
+[[targets]]
+name = "txc"
+registry = "dy-sec.tencentcloudcr.com"
+namespace = "cloud"
+username = "${SEC_TCR_USERNAME}"
+password = "${SEC_TCR_PASSWORD}"
+
+[targets.storage]
+kind = "cos"
+region = "ap-guangzhou"
+bucket = "wist-1347593047"
+prefix = "warp-hub"
+secret_id = "${SEC_TX_COS_SECRET_ID}"
+secret_key = "${SEC_TX_COS_SECRET_KEY}"
+
+# 阿里云 target：镜像去 ACR，包落 OSS
+# [[targets]]
+# name = "acr"
+# registry = "registry.cn-hongkong.aliyuncs.com"
+# namespace = "dayu"
+# username = "${SEC_ACR_USERNAME}"
+# password = "${SEC_ACR_PASSWORD}"
+#
+# [targets.storage]
+# kind = "oss"
+# region = "cn-hongkong"
+# bucket = "warp-hub-artifacts"
+# prefix = "warp-hub"
+# secret_id = "${SEC_ALI_OSS_ACCESS_KEY_ID}"
+# secret_key = "${SEC_ALI_OSS_ACCESS_KEY_SECRET}"
+```
+
+对象 key = `<prefix>/<component>/<version>/<file>`；幂等靠目标端 `HEAD` + 大小一致，上传是流式。
+轮询时源上 `releases = true` 就会自动跑；手工跑用 `warp-hub-ctrl package --component … --tag …`。
+顶层 `[[storage]]` 仍兼容（全局存储），但推荐把存储挂在 target 下。
+
+> tag 匹配：精确 tag 优先；镜像 tag 与 Release tag 只差一个 `v` 前缀时自动回退
+> （例如 ghcr 的 `0.39.0-alpha` ↔ GitHub Release 的 `v0.39.0-alpha`）。
+> 对象 key / 账本 version 仍用**传入的镜像 tag**，保证和 `/downloads?version=` 对得上。
+`kind` 目前支持 `cos`（v5 签名）与 `oss`（V4 签名）；AWS S3 等后置（P2）。

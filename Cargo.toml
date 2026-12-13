@@ -23,9 +23,22 @@ env_logger = "0.11"
 futures-util = "0.3"
 hex = "0.4"
 log = "0.4"
+# 轮询的 tag 过滤（`[poller] tag_regex`）。
+regex = "1"
+# 「最新制品」的版本序（`[poller] latest_only`）。
+semver = "1"
+# 腾讯 COS 签名（q-sign-algorithm=sha1）。
+hmac = "0.13"
+sha1 = "0.11"
 # 密钥文件 + `${SEC_...}` 展开：与 wist-evidence / wist-center 同一套口径。
 orion-sec = "0.7"
 orion-variate = "0.14"
+# 管理面访问凭据（wist-cred 的验证方 X）：mTLS 收摘要 + 本地 Bearer 校验。
+# 与 wist-center / wist-field-api 同一套运行时（摘要只存 sha256）。
+wist-cred-peer = "0.5"
+wist-auth = { version = "0.3", features = ["credential"] }
+wist-pki = "0.1.2"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 # OCI Distribution API 全走运行时 HTTP；rustls 后端（不依赖系统 OpenSSL）。
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
 serde = { version = "1", features = ["derive"] }

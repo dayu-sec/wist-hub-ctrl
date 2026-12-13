@@ -10,7 +10,7 @@
 //!    → `<namespace>/wist-field-api`），不靠猜前缀。
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use orion_sec::sec::NoSecConv;
 use orion_sec::{SecFileFmt, load_sec_dict, load_secfile_by};
@@ -19,6 +19,22 @@ use orion_variate::vars::{EnvChecker, EnvDict, EnvEvaluable, ValueType};
 /// 密钥文件路径的环境变量名（与 `WIST_EVIDENCE_SEC_FILE` 同一个用法）。
 const SEC_FILE_ENV: &str = "WARP_HUB_SEC_FILE";
 
+/// 运行期新增源的覆盖层目录：主配置同级的 `<配置名>.d/`。
+///
+/// 例：`conf/sync-hub.toml` → `conf/sync-hub.d/`；
+/// `/root/warp-hub/warp-hub-ctrl.toml` → `/root/warp-hub/warp-hub-ctrl.d/`。
+/// 一个源一个 `<component>.toml`，不再套 `sources/` 子目录。
+pub fn overlay_dir(config_path: &Path) -> PathBuf {
+    let stem = config_path
+        .file_stem()
+        .map(|stem| stem.to_os_string())
+        .unwrap_or_else(|| "warp-hub-ctrl".into());
+    let parent = config_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut dir = stem;
+    dir.push(".d");
+    parent.join(dir)
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -26,9 +42,138 @@ pub struct Config {
     #[serde(default)]
     pub ledger: LedgerConfig,
     #[serde(default)]
+    pub poller: PollerConfig,
+    #[serde(default)]
+    pub github: GithubConfig,
+    /// 包落地的对象存储（P1：腾讯 COS / 阿里 OSS）。
+    #[serde(default)]
+    pub storage: Vec<Storage>,
+    /// 管理面访问凭据（wist-cred）：「本服务是验证方 X」。
+    ///
+    /// 配了就按 cred 签发的 token 验；`[server] token` 降级为 break-glass。
+    #[serde(default)]
+    pub credentials: Option<CredentialsConfig>,
+    #[serde(default)]
     pub sources: Vec<Source>,
     #[serde(default)]
     pub targets: Vec<Target>,
+}
+
+/// GitHub API 访问口径（读 Release 资产）。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct GithubConfig {
+    #[serde(default = "default_github_api")]
+    pub api: String,
+    /// 私有仓库需要（`contents:read`）；公开仓库可省略。
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+impl Default for GithubConfig {
+    fn default() -> Self {
+        Self {
+            api: default_github_api(),
+            token: None,
+        }
+    }
+}
+
+fn default_github_api() -> String {
+    "https://api.github.com".to_string()
+}
+
+/// 管理面访问凭据（`wist-cred` 的验证方 `X`）。
+///
+/// 材料都在接入命令落的 `cred.toml` 里（`[identity]` + `[verify]`），这里只写一句 `file`；
+/// 把凭据值再抄一遍就一定会漂（与 wist-center / wist-field-api 同口径）。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialsConfig {
+    /// 接入命令落的 `cred.toml`；相对路径按进程 CWD 解（部署栈里建议写绝对路径）。
+    pub file: PathBuf,
+    /// cred 推送摘要的 mTLS 监听（默认 `0.0.0.0:3103`）。
+    #[serde(default = "default_credentials_listen")]
+    pub listen_addr: String,
+    /// 摘要表落盘（只存 sha256）；缺省 = `cred.toml` 同目录的 `credentials.json`。
+    /// 相对路径按 `cred.toml` 所在目录解。
+    #[serde(default)]
+    pub store_path: Option<PathBuf>,
+    /// 进管理面需要的角色（命中一个即可，默认 `admin`）。
+    #[serde(default = "default_admin_roles")]
+    pub required_roles: Vec<String>,
+}
+
+fn default_credentials_listen() -> String {
+    "0.0.0.0:3103".to_string()
+}
+
+fn default_admin_roles() -> Vec<String> {
+    vec!["admin".to_string()]
+}
+
+/// 一个对象存储端点（P1：腾讯 COS / 阿里 OSS）。
+///
+/// 推荐作为 target 的子表使用：`[targets.storage]`，名称自动取 target 名；
+/// 顶层 `[[storage]]` 保留为全局/兼容写法。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Storage {
+    /// 顶层存储必填；target 子表可省略（归一化时取 target 名）。
+    #[serde(default)]
+    pub name: String,
+    /// `cos` / `oss`（P1）。
+    pub kind: String,
+    pub region: String,
+    pub bucket: String,
+    /// 对象 key 前缀；空 = 直接 `<component>/<version>/<file>`。
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub secret_id: Option<String>,
+    #[serde(default)]
+    pub secret_key: Option<String>,
+    /// 测试 / 私有化用：替代 `https://<bucket>.cos.<region>.myqcloud.com`。
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
+impl Storage {
+    /// 对象 key：`<prefix>/<component>/<version>/<file>`（prefix 为空时省略）。
+    pub fn key(&self, component: &str, version: &str, file: &str) -> String {
+        let prefix = self.prefix.trim_matches('/');
+        if prefix.is_empty() {
+            format!("{component}/{version}/{file}")
+        } else {
+            format!("{prefix}/{component}/{version}/{file}")
+        }
+    }
+
+    /// 对外可读的存储端点（不含任何凭据）。
+    ///
+    /// `endpoint` 显式配置时原样返回（测试 / 私有化端点）；否则按云推导：
+    /// - COS：`https://<bucket>.cos.<region>.myqcloud.com`
+    /// - OSS：`https://<bucket>.oss-<region>.aliyuncs.com`
+    pub fn public_endpoint(&self) -> String {
+        if let Some(endpoint) = self
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return endpoint.trim_end_matches('/').to_string();
+        }
+        match self.kind.as_str() {
+            "cos" => format!("https://{}.cos.{}.myqcloud.com", self.bucket, self.region),
+            "oss" => {
+                let suffix = if self.region.starts_with("oss-") {
+                    self.region.clone()
+                } else {
+                    format!("oss-{}", self.region)
+                };
+                format!("https://{}.{}.aliyuncs.com", self.bucket, suffix)
+            }
+            _ => String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -53,6 +198,67 @@ fn default_listen() -> String {
     "127.0.0.1:19300".to_string()
 }
 
+/// 定时轮询：从源 registry 的 `tags/list` 发现新 tag 并触发分发。
+///
+/// 为什么是轮询而不是 GitHub webhook：HK 主机「只出不进」（设计稿 §11.1），
+/// webhook 需要公网可达的接收端点。轮询只发出站请求，部署形态不用改。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PollerConfig {
+    /// 开不开轮询（`serve` 只在这个开关为真时起后台任务）。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 两轮之间的间隔（秒）。低于 10 按 10 算，避免把 registry 打爆。
+    #[serde(default = "default_poll_interval")]
+    pub interval_secs: u64,
+    /// 只轮询匹配的 tag（Rust regex，**搜索式**，不是整串匹配）。缺省 = 全部。
+    /// 例：`^v[0-9]` 只认版本 tag。
+    #[serde(default)]
+    pub tag_regex: Option<String>,
+    /// 每个订阅项只搬 **semver 最大**的那个 tag（「最新制品」语义，含 `-alpha` / `-beta`）。
+    /// 关掉 = 所有尚未成功的新 tag 按版本从新到旧搬（受 `max_per_round` 约束），适合回填。
+    #[serde(default = "default_latest_only")]
+    pub latest_only: bool,
+    /// 每轮最多触发几次分发（`latest_only = false` 时生效）：首次接入不会一口气推完历史 tag。
+    #[serde(default = "default_poll_max")]
+    pub max_per_round: usize,
+    /// 只对这些目标分发；缺省 = 全部。
+    #[serde(default)]
+    pub targets: Option<Vec<String>>,
+    /// `running` 超过这个秒数视为上次进程崩了留下的，按可重跑处理（设计稿 §8「恢复」）。
+    #[serde(default = "default_stale_running")]
+    pub stale_running_secs: u64,
+}
+
+impl Default for PollerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: default_poll_interval(),
+            tag_regex: None,
+            latest_only: default_latest_only(),
+            max_per_round: default_poll_max(),
+            targets: None,
+            stale_running_secs: default_stale_running(),
+        }
+    }
+}
+
+fn default_poll_interval() -> u64 {
+    60
+}
+
+fn default_poll_max() -> usize {
+    5
+}
+
+fn default_latest_only() -> bool {
+    true
+}
+
+fn default_stale_running() -> u64 {
+    3600
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct LedgerConfig {
     /// `postgres://…`；不配 = 内存账本（只用于本地联调与测试）。
@@ -74,6 +280,13 @@ pub struct Source {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+    /// 同时同步该 tag 的 GitHub Release 资产（包 → 对象存储）。
+    #[serde(default)]
+    pub releases: bool,
+    /// 包落到哪些对象存储：写 target 名（`[targets.storage]`）或顶层 storage 名；
+    /// 缺省 = 全部。
+    #[serde(default)]
+    pub storage: Option<Vec<String>>,
 }
 
 impl Source {
@@ -108,6 +321,9 @@ pub struct Target {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+    /// 该云配套的对象存储（腾讯 S3 = COS，阿里 S3 = OSS）。
+    #[serde(default)]
+    pub storage: Option<Storage>,
     /// 自签证书的 CA（PEM）。与 `insecure` 二选一。
     #[serde(default)]
     pub ca_file: Option<String>,
@@ -134,15 +350,48 @@ impl Target {
 
 impl Config {
     /// 读文件 + 从密钥文件/环境展开 `${...}` + 解析。
+    ///
+    /// 除了主配置，还会合并主配置同级的 `<配置名>.d/*.toml`（运行期新增的源）。
+    /// 覆盖层只接受 `[[sources]]`：它是 `warp-hub-web` 写出来的，不碰主配置、
+    /// 不把凭据写进主文件。
     pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let dict = secret_dict()?;
         let raw = std::fs::read_to_string(path)
             .map_err(|err| anyhow::anyhow!("read config {}: {err}", path.display()))?;
-        let dict = secret_dict()?;
-        Self::parse_with(&raw, &dict)
+        let mut config = Self::parse_raw(&raw, &dict)?;
+
+        let overlay = overlay_dir(path);
+        if overlay.is_dir() {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(&overlay)
+                .map_err(|err| anyhow::anyhow!("read {}: {err}", overlay.display()))?
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|file| file.extension().is_some_and(|ext| ext == "toml"))
+                .collect();
+            files.sort();
+            for file in files {
+                let raw = std::fs::read_to_string(&file)
+                    .map_err(|err| anyhow::anyhow!("read {}: {err}", file.display()))?;
+                let fragment = Self::parse_raw(&raw, &dict)
+                    .map_err(|err| anyhow::anyhow!("overlay source {}: {err}", file.display()))?;
+                config.sources.extend(fragment.sources);
+            }
+        }
+
+        config.normalize();
+        config.validate()?;
+        Ok(config)
     }
 
     /// 用给定字典展开并解析（测试，以及「配置内容来自别处」的场景）。
     pub fn parse_with(raw: &str, dict: &EnvDict) -> anyhow::Result<Self> {
+        let mut config = Self::parse_raw(raw, dict)?;
+        config.normalize();
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// 不校验的解析：供 `load` 先合并覆盖层、最后统一校验。
+    fn parse_raw(raw: &str, dict: &EnvDict) -> anyhow::Result<Self> {
         let expanded: String = raw.to_string().env_eval(dict);
         if expanded.needs_env_eval() {
             anyhow::bail!(
@@ -152,18 +401,85 @@ impl Config {
         }
         let config: Config =
             toml::from_str(&expanded).map_err(|err| anyhow::anyhow!("parse config: {err}"))?;
-        config.validate()?;
         Ok(config)
     }
 
+    /// 运行期新增一个源（先校验再提交；调用方负责持久化与热替换）。
+    pub fn with_added_source(&self, source: Source) -> anyhow::Result<Self> {
+        let mut next = self.clone();
+        next.sources.push(source);
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// 归一化：target 子存储的 name 固定取 target 名。
+    fn normalize(&mut self) {
+        for target in &mut self.targets {
+            if let Some(storage) = &mut target.storage {
+                storage.name = target.name.clone();
+            }
+        }
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
+        let mut storage_names = BTreeSet::new();
+        for storage in &self.storage {
+            if storage.name.trim().is_empty() {
+                anyhow::bail!("[[storage]] needs name");
+            }
+            if !storage_names.insert(storage.name.clone()) {
+                anyhow::bail!("duplicate storage {}", storage.name);
+            }
+            Self::validate_storage(storage)?;
+        }
+        for target in &self.targets {
+            if let Some(storage) = &target.storage {
+                if target.name.trim().is_empty() || storage.kind.trim().is_empty() {
+                    anyhow::bail!("target storage needs target name and kind");
+                }
+                if !storage_names.insert(storage.name.clone()) {
+                    anyhow::bail!("duplicate storage {}", storage.name);
+                }
+                Self::validate_storage(storage)?;
+            }
+        }
+
         let mut components = BTreeSet::new();
         for source in &self.sources {
-            if source.component.trim().is_empty() || source.repository.trim().is_empty() {
-                anyhow::bail!("[[sources]] needs component and repository");
+            if source.component.trim().is_empty()
+                || source.registry.trim().is_empty()
+                || source.repository.trim().is_empty()
+            {
+                anyhow::bail!("[[sources]] needs component, registry and repository");
             }
             if !components.insert(source.component.clone()) {
                 anyhow::bail!("duplicate component {}", source.component);
+            }
+            if let Some(names) = source.storage.as_deref() {
+                if names.is_empty() {
+                    anyhow::bail!(
+                        "source {}: storage is empty; drop the key to use all storages",
+                        source.component
+                    );
+                }
+                for name in names {
+                    if !storage_names.contains(name) {
+                        anyhow::bail!("source {}: unknown storage {name}", source.component);
+                    }
+                }
+            }
+            if source.releases && storage_names.is_empty() {
+                anyhow::bail!(
+                    "source {}: releases = true but no storage registered (add [targets.storage])",
+                    source.component
+                );
+            }
+            // 轮询每分钟都会查一次 Release；未认证的 GitHub API 只有 60 次/小时。
+            if source.releases && self.github.token.as_deref().unwrap_or("").is_empty() {
+                anyhow::bail!(
+                    "source {}: releases = true needs [github] token (api rate limit)",
+                    source.component
+                );
             }
         }
         let mut names = BTreeSet::new();
@@ -184,6 +500,33 @@ impl Config {
                 anyhow::bail!("target {}: concurrency must be >= 1", target.name);
             }
         }
+        if let Some(credentials) = &self.credentials {
+            if credentials.required_roles.is_empty() {
+                anyhow::bail!("[credentials] required_roles is empty; drop the key to use admin");
+            }
+            if credentials.listen_addr.trim().is_empty() {
+                anyhow::bail!("[credentials] listen_addr is empty");
+            }
+            if credentials.file.as_os_str().is_empty() {
+                anyhow::bail!(
+                    "[credentials] file must point at the cred.toml from the join command"
+                );
+            }
+        }
+        if let Some(pattern) = self.poller.tag_regex.as_deref() {
+            regex::Regex::new(pattern)
+                .map_err(|err| anyhow::anyhow!("[poller] tag_regex {pattern:?}: {err}"))?;
+        }
+        if let Some(names) = self.poller.targets.as_deref() {
+            for name in names {
+                if self.target(name).is_none() {
+                    anyhow::bail!("[poller] targets: unknown target {name}");
+                }
+            }
+            if names.is_empty() {
+                anyhow::bail!("[poller] targets is empty; drop the key to use all targets");
+            }
+        }
         Ok(())
     }
 
@@ -193,6 +536,50 @@ impl Config {
 
     pub fn target(&self, name: &str) -> Option<&Target> {
         self.targets.iter().find(|t| t.name == name)
+    }
+
+    pub fn storage(&self, name: &str) -> Option<&Storage> {
+        self.storage
+            .iter()
+            .find(|storage| storage.name == name)
+            .or_else(|| {
+                self.targets
+                    .iter()
+                    .filter_map(|target| target.storage.as_ref())
+                    .find(|storage| storage.name == name)
+            })
+    }
+
+    /// 所有对象存储：顶层 `[[storage]]` + 各 target 的 `[targets.storage]`。
+    pub fn storages(&self) -> impl Iterator<Item = &Storage> {
+        self.storage.iter().chain(
+            self.targets
+                .iter()
+                .filter_map(|target| target.storage.as_ref()),
+        )
+    }
+
+    fn validate_storage(storage: &Storage) -> anyhow::Result<()> {
+        match storage.kind.as_str() {
+            kind @ ("cos" | "oss") => {
+                if storage.region.trim().is_empty() || storage.bucket.trim().is_empty() {
+                    anyhow::bail!("storage {}: {kind} needs region and bucket", storage.name);
+                }
+                if storage.secret_id.as_deref().unwrap_or("").is_empty()
+                    || storage.secret_key.as_deref().unwrap_or("").is_empty()
+                {
+                    anyhow::bail!(
+                        "storage {}: {kind} needs secret_id and secret_key",
+                        storage.name
+                    );
+                }
+            }
+            other => anyhow::bail!(
+                "storage {}: unsupported kind {other} (P1 supports cos and oss)",
+                storage.name
+            ),
+        }
+        Ok(())
     }
 }
 
@@ -252,12 +639,187 @@ password = "p"
     }
 
     #[test]
+    fn credentials_need_at_least_one_role() {
+        let raw = r#"
+[credentials]
+file = "cred.toml"
+required_roles = []
+"#;
+        let err = Config::parse_with(raw, &EnvDict::new()).unwrap_err();
+        assert!(err.to_string().contains("required_roles"), "{err}");
+    }
+
+    #[test]
+    fn credentials_default_to_admin_and_3103() {
+        let config = Config::parse_with(
+            r#"
+[credentials]
+file = "cred.toml"
+"#,
+            &EnvDict::new(),
+        )
+        .expect("config");
+        let credentials = config.credentials.expect("credentials");
+        assert_eq!(credentials.listen_addr, "0.0.0.0:3103");
+        assert_eq!(credentials.required_roles, vec!["admin".to_string()]);
+        assert!(credentials.store_path.is_none());
+    }
+
+    #[test]
     fn target_repository_is_namespace_plus_leaf() {
         let config = Config::parse_with(sample(), &EnvDict::new()).expect("config");
         let source = config.source("wist-field-api").expect("source");
         let target = config.target("tcr").expect("target");
         assert_eq!(target.repository_for(source), "cloud/wist-field-api");
         assert_eq!(source.image(), "ghcr.io/dayu-sec/wist-field-api");
+    }
+
+    fn with_storage(raw: &str) -> String {
+        format!(
+            r#"
+[[storage]]
+name = "tx-cos"
+kind = "cos"
+region = "ap-hongkong"
+bucket = "github-1347593047"
+prefix = "warp-hub"
+secret_id = "AKIDtest"
+secret_key = "secret"
+
+{raw}
+"#
+        )
+    }
+
+    #[test]
+    fn cos_storage_builds_the_documented_key() {
+        let config = Config::parse_with(&with_storage(sample()), &EnvDict::new()).expect("config");
+        let storage = config.storage("tx-cos").expect("storage");
+        assert_eq!(
+            storage.key("demo", "v1.2.3", "agent.tar.gz"),
+            "warp-hub/demo/v1.2.3/agent.tar.gz"
+        );
+    }
+
+    #[test]
+    fn cos_storage_requires_credentials() {
+        let raw = with_storage(sample()).replace("secret_key = \"secret\"\n", "");
+        let err = Config::parse_with(&raw, &EnvDict::new()).unwrap_err();
+        assert!(
+            err.to_string().contains("secret_id and secret_key"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn oss_storage_uses_the_same_credentials_and_key_layout() {
+        let raw = with_storage(sample())
+            .replace(r#"kind = "cos""#, r#"kind = "oss""#)
+            .replace("name = \"tx-cos\"", "name = \"ali-oss\"");
+        let config = Config::parse_with(&raw, &EnvDict::new()).expect("config");
+        let storage = config.storage("ali-oss").expect("storage");
+        assert_eq!(storage.kind, "oss");
+        assert_eq!(
+            storage.key("demo", "v1.2.3", "agent.tar.gz"),
+            "warp-hub/demo/v1.2.3/agent.tar.gz"
+        );
+    }
+
+    #[test]
+    fn an_unknown_storage_kind_is_rejected() {
+        let raw = with_storage(sample()).replace(r#"kind = "cos""#, r#"kind = "s3""#);
+        let err = Config::parse_with(&raw, &EnvDict::new()).unwrap_err();
+        assert!(err.to_string().contains("P1 supports cos and oss"), "{err}");
+    }
+
+    #[test]
+    fn target_storage_is_named_after_the_target() {
+        let raw = r#"
+[server]
+token = "t"
+
+[github]
+token = "ghp_test"
+
+[[sources]]
+component = "demo"
+registry = "ghcr.io"
+repository = "dayu-sec/demo"
+releases = true
+storage = ["txc"]
+
+[[targets]]
+name = "txc"
+registry = "example.invalid"
+username = "u"
+password = "p"
+
+[targets.storage]
+kind = "cos"
+region = "ap-guangzhou"
+bucket = "wist-1347593047"
+prefix = "warp-hub"
+secret_id = "ak"
+secret_key = "sk"
+"#;
+        let config = Config::parse_with(raw, &EnvDict::new()).expect("config");
+        let storage = config.storage("txc").expect("target storage");
+        assert_eq!(storage.kind, "cos");
+        assert_eq!(storage.bucket, "wist-1347593047");
+        assert_eq!(config.storages().count(), 1);
+        assert_eq!(
+            storage.public_endpoint(),
+            "https://wist-1347593047.cos.ap-guangzhou.myqcloud.com"
+        );
+    }
+
+    #[test]
+    fn a_target_storage_name_cannot_collide_with_a_global_storage() {
+        let raw = r#"
+[server]
+token = "t"
+
+[[storage]]
+name = "txc"
+kind = "cos"
+region = "ap-guangzhou"
+bucket = "b"
+secret_id = "ak"
+secret_key = "sk"
+
+[[targets]]
+name = "txc"
+registry = "example.invalid"
+
+[targets.storage]
+kind = "cos"
+region = "ap-guangzhou"
+bucket = "b2"
+secret_id = "ak"
+secret_key = "sk"
+"#;
+        let err = Config::parse_with(raw, &EnvDict::new()).unwrap_err();
+        assert!(err.to_string().contains("duplicate storage txc"), "{err}");
+    }
+
+    #[test]
+    fn releases_require_a_github_token() {
+        let raw = with_storage(sample()).replace(
+            "repository = \"dayu-sec/wist-field-api\"",
+            "repository = \"dayu-sec/wist-field-api\"\nreleases = true",
+        );
+        let err = Config::parse_with(&raw, &EnvDict::new()).unwrap_err();
+        assert!(err.to_string().contains("[github] token"), "{err}");
+    }
+
+    #[test]
+    fn a_source_cannot_reference_an_unknown_storage() {
+        let raw = with_storage(sample()).replace(
+            "repository = \"dayu-sec/wist-field-api\"",
+            "repository = \"dayu-sec/wist-field-api\"\nreleases = true\nstorage = [\"nope\"]",
+        );
+        let err = Config::parse_with(&raw, &EnvDict::new()).unwrap_err();
+        assert!(err.to_string().contains("unknown storage nope"), "{err}");
     }
 
     #[test]

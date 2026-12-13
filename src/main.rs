@@ -1,7 +1,7 @@
-//! `warp-hub-ctrl` 命令行入口：`plan` / `sync` / `status` / `serve`。
+//! `warp-hub-ctrl` 命令行入口：`plan` / `sync` / `status` / `poll` / `serve`。
 //!
 //! 发版主路径是 `sync`（P0 只依赖 CLI）；`serve` 提供 `/healthz` 与管理面，
-//! 给栈里的健康检查与后续的 `warp-hub-web` 用。
+//! 并在 `[poller] enabled = true` 时后台轮询源 registry 的新 tag。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 
 use warp_hub_ctrl::config::Config;
+use warp_hub_ctrl::config_store::ConfigStore;
 use warp_hub_ctrl::ledger::{Ledger, MemoryLedger};
 use warp_hub_ctrl::sync::{self, SyncRequest};
 
@@ -55,7 +56,19 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         limit: i64,
     },
-    /// 起管理面（`/healthz`、`/metrics`、`/api/*`）。
+    /// 把一个 tag 的 GitHub Release 资产同步到对象存储（P1：腾讯 COS / 阿里 OSS）。
+    Package {
+        #[arg(long)]
+        component: String,
+        #[arg(long)]
+        tag: String,
+        /// 只推这些 storage（target 名）；缺省按源配置 / 全部。
+        #[arg(long)]
+        storage: Vec<String>,
+    },
+    /// 跑一轮轮询（发现新 tag 并触发分发）：给 systemd timer 或手工验证用。
+    Poll,
+    /// 起管理面（`/healthz`、`/metrics`、`/api/*`）；`[poller] enabled` 时同时跑轮询。
     Serve,
 }
 
@@ -69,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| PathBuf::from("warp-hub-ctrl.toml"));
     let config = Config::load(&path)?;
     let ledger = build_ledger(&config).await?;
+    let store = Arc::new(ConfigStore::new(path, config));
 
     match cli.command {
         Command::Plan {
@@ -76,8 +90,9 @@ async fn main() -> anyhow::Result<()> {
             tag,
             target,
         } => {
+            let config = store.current();
             let report = run_sync(
-                &config,
+                config.as_ref(),
                 ledger.as_ref(),
                 component,
                 tag,
@@ -96,8 +111,9 @@ async fn main() -> anyhow::Result<()> {
             force,
             actor,
         } => {
+            let config = store.current();
             let report = run_sync(
-                &config,
+                config.as_ref(),
                 ledger.as_ref(),
                 component,
                 tag,
@@ -116,7 +132,35 @@ async fn main() -> anyhow::Result<()> {
             let runs = ledger.recent(limit).await?;
             println!("{}", serde_json::to_string_pretty(&runs)?);
         }
-        Command::Serve => serve(config, ledger).await?,
+        Command::Package {
+            component,
+            tag,
+            storage,
+        } => {
+            let config = store.current();
+            let source = config
+                .source(&component)
+                .ok_or_else(|| anyhow::anyhow!("component {component} is not in [[sources]]"))?;
+            let only = (!storage.is_empty()).then_some(storage);
+            let report = warp_hub_ctrl::packages::sync_tag(
+                config.as_ref(),
+                ledger.as_ref(),
+                source,
+                &tag,
+                only.as_deref(),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if report.failed > 0 {
+                std::process::exit(2);
+            }
+        }
+        Command::Poll => {
+            let config = store.current();
+            let report = warp_hub_ctrl::poller::run_round(config.as_ref(), ledger.as_ref()).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Serve => serve(store, ledger).await?,
     }
     Ok(())
 }
@@ -143,21 +187,41 @@ async fn run_sync(
     sync::run(config, ledger, request).await
 }
 
-async fn serve(config: Config, ledger: Arc<dyn Ledger>) -> anyhow::Result<()> {
-    let token = config.server.token.clone().ok_or_else(|| {
-        anyhow::anyhow!(
-            "[server] token 必须配置：管理面不允许无鉴权（见设计稿 §9）。\
-             本地联调可临时设一个任意串。"
-        )
-    })?;
-    let _ = token;
+async fn serve(store: Arc<ConfigStore>, ledger: Arc<dyn Ledger>) -> anyhow::Result<()> {
+    let config = store.current();
+    // 凭据服务在启动期装配（材料缺失 / 链不对直接拒启），收数 listener 随进程跑。
+    let credentials = match config.credentials.as_ref() {
+        Some(credentials_config) => {
+            let runtime = Arc::new(warp_hub_ctrl::credentials::build(credentials_config)?);
+            warp_hub_ctrl::credentials::spawn_listener(runtime.clone());
+            Some(runtime)
+        }
+        None => None,
+    };
+    let break_glass = config
+        .server
+        .token
+        .as_deref()
+        .is_some_and(|token| !token.is_empty());
+    if credentials.is_none() && !break_glass {
+        anyhow::bail!(
+            "管理面不允许无鉴权：配 [credentials]（wist-cred 的 cred.toml）或 [server] token"
+        );
+    }
+    if credentials.is_some() && break_glass {
+        log::warn!("[server] token 作为 break-glass 仍可用；日常入口应该走 wist-cred 凭据 token");
+    }
     let listen_addr = config.server.listen_addr.clone();
     if !listen_addr.starts_with("127.0.0.1") && !listen_addr.starts_with("[::1]") {
         log::warn!("management API on {listen_addr}: make sure it is VPN/internal only");
     }
+    if config.poller.enabled {
+        tokio::spawn(warp_hub_ctrl::poller::serve(store.clone(), ledger.clone()));
+    }
     let state = warp_hub_ctrl::http::AppState {
-        config: Arc::new(config),
+        config: store,
         ledger,
+        credentials,
     };
     let app = warp_hub_ctrl::http::router(state);
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;

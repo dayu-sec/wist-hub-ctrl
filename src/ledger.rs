@@ -36,6 +36,30 @@ pub struct NewRun<'a> {
     pub actor: &'a str,
 }
 
+/// 一个包对象的审计行（`(component, version, storage, key)` 唯一）。
+pub struct ObjectRecord<'a> {
+    pub component: &'a str,
+    pub version: &'a str,
+    pub storage: &'a str,
+    pub key: &'a str,
+    pub size: u64,
+    pub sha256: Option<&'a str>,
+    pub state: &'a str,
+}
+
+/// 包对象的只读快照（`GET /api/components/{component}/downloads` 用）。
+#[derive(Debug, Clone, Serialize)]
+pub struct ObjectDetail {
+    pub component: String,
+    pub version: String,
+    pub storage: String,
+    pub key: String,
+    pub size: u64,
+    pub sha256: Option<String>,
+    pub state: String,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// 一个目标的状态快照（写账本与查账本共用）。
 pub struct TargetUpdate<'a> {
     pub run_id: i64,
@@ -83,6 +107,28 @@ pub trait Ledger: Send + Sync {
     ) -> anyhow::Result<()>;
 
     async fn recent(&self, limit: i64) -> anyhow::Result<Vec<RunSummary>>;
+
+    /// 单次 run（`/api/syncs/{id}`）。不存在返回 `None`（调用方回 404）。
+    async fn run(&self, run_id: i64) -> anyhow::Result<Option<RunSummary>>;
+
+    /// 一次 run 的每个 target 的快照。
+    async fn targets(&self, run_id: i64) -> anyhow::Result<Vec<TargetDetail>>;
+
+    /// 一次 run 的逐层明细。
+    async fn blobs(&self, run_id: i64) -> anyhow::Result<Vec<BlobDetail>>;
+
+    /// 同一个 `(component, version)` 最近一次 run。轮询用它判断「已同步 / 在跑 / 失败待人工」。
+    async fn latest(&self, component: &str, version: &str) -> anyhow::Result<Option<RunSummary>>;
+
+    /// 包落地审计（P1：Release 资产 → 对象存储）。只写不读，正确性靠目标端 HEAD。
+    async fn object(&self, object: ObjectRecord<'_>) -> anyhow::Result<()>;
+
+    /// 包对象的只读清单（下载面用）。`version = None` 时返回该组件所有版本。
+    async fn objects(
+        &self,
+        component: &str,
+        version: Option<&str>,
+    ) -> anyhow::Result<Vec<ObjectDetail>>;
 }
 
 /// 目标行的可读快照（内存实现里也能读回来查）。
@@ -95,6 +141,40 @@ pub struct TargetSnapshot {
     pub bytes_total: u64,
     pub bytes_done: u64,
     pub error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// 一个目标在一次 run 里的明细（`GET /api/syncs/{id}`）。
+#[derive(Debug, Clone, Serialize)]
+pub struct TargetDetail {
+    pub target: String,
+    pub state: String,
+    pub target_digest: Option<String>,
+    pub blobs_total: usize,
+    pub blobs_done: usize,
+    pub bytes_total: u64,
+    pub bytes_done: u64,
+    pub error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// 一个 blob（层）在一次 run 里的状态：Web 用它回答「卡在哪一层」。
+#[derive(Debug, Clone, Serialize)]
+pub struct BlobDetail {
+    pub target: String,
+    pub digest: String,
+    pub size: u64,
+    pub state: String,
+    pub attempts: i32,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct BlobSnapshot {
+    size: u64,
+    state: String,
+    attempts: i32,
+    updated_at: DateTime<Utc>,
 }
 
 // ── 内存实现（测试 / 本地联调） ──────────────────────────────────────────────
@@ -109,7 +189,19 @@ struct MemoryState {
     next_id: i64,
     runs: Vec<RunSummary>,
     targets: std::collections::BTreeMap<(i64, String), TargetSnapshot>,
-    blobs: std::collections::BTreeSet<(i64, String, String)>,
+    blobs: std::collections::BTreeMap<(i64, String, String), BlobSnapshot>,
+    /// `(component, version, storage, key)` → 对象快照。
+    objects: std::collections::BTreeMap<ObjectKey, ObjectSnapshot>,
+}
+
+type ObjectKey = (String, String, String, String);
+
+#[derive(Debug, Clone)]
+struct ObjectSnapshot {
+    size: u64,
+    sha256: Option<String>,
+    state: String,
+    updated_at: DateTime<Utc>,
 }
 
 impl MemoryLedger {
@@ -126,12 +218,32 @@ impl MemoryLedger {
             .cloned()
     }
 
+    pub fn object_state(
+        &self,
+        component: &str,
+        version: &str,
+        storage: &str,
+        key: &str,
+    ) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("ledger poisoned")
+            .objects
+            .get(&(
+                component.to_string(),
+                version.to_string(),
+                storage.to_string(),
+                key.to_string(),
+            ))
+            .map(|snapshot| snapshot.state.clone())
+    }
+
     pub fn blob_count(&self, run_id: i64) -> usize {
         self.inner
             .lock()
             .expect("ledger poisoned")
             .blobs
-            .iter()
+            .keys()
             .filter(|(id, _, _)| *id == run_id)
             .count()
     }
@@ -190,6 +302,7 @@ impl Ledger for MemoryLedger {
                 bytes_total: update.bytes_total,
                 bytes_done: update.bytes_done,
                 error: update.error.map(str::to_string),
+                updated_at: Utc::now(),
             },
         );
         Ok(())
@@ -203,12 +316,20 @@ impl Ledger for MemoryLedger {
         size: u64,
         state: &str,
     ) -> anyhow::Result<()> {
-        let _ = (size, state);
-        self.inner.lock().expect("ledger poisoned").blobs.insert((
-            run_id,
-            target.to_string(),
-            digest.to_string(),
-        ));
+        let mut state_map = self.inner.lock().expect("ledger poisoned");
+        let slot = state_map
+            .blobs
+            .entry((run_id, target.to_string(), digest.to_string()))
+            .or_insert(BlobSnapshot {
+                size,
+                state: state.to_string(),
+                attempts: 0,
+                updated_at: Utc::now(),
+            });
+        slot.size = size;
+        slot.state = state.to_string();
+        slot.attempts += 1;
+        slot.updated_at = Utc::now();
         Ok(())
     }
 
@@ -239,6 +360,121 @@ impl Ledger for MemoryLedger {
         runs.truncate(limit.max(1) as usize);
         Ok(runs)
     }
+
+    async fn run(&self, run_id: i64) -> anyhow::Result<Option<RunSummary>> {
+        let state = self.inner.lock().expect("ledger poisoned");
+        Ok(state.runs.iter().find(|run| run.id == run_id).cloned())
+    }
+
+    async fn targets(&self, run_id: i64) -> anyhow::Result<Vec<TargetDetail>> {
+        let state = self.inner.lock().expect("ledger poisoned");
+        let mut targets: Vec<TargetDetail> = state
+            .targets
+            .iter()
+            .filter(|((id, _), _)| *id == run_id)
+            .map(|((_, name), snapshot)| TargetDetail {
+                target: name.clone(),
+                state: snapshot.state.clone(),
+                target_digest: snapshot.target_digest.clone(),
+                blobs_total: snapshot.blobs_total,
+                blobs_done: snapshot.blobs_done,
+                bytes_total: snapshot.bytes_total,
+                bytes_done: snapshot.bytes_done,
+                error: snapshot.error.clone(),
+                updated_at: snapshot.updated_at,
+            })
+            .collect();
+        targets.sort_by(|left, right| left.target.cmp(&right.target));
+        Ok(targets)
+    }
+
+    async fn blobs(&self, run_id: i64) -> anyhow::Result<Vec<BlobDetail>> {
+        let state = self.inner.lock().expect("ledger poisoned");
+        let mut blobs: Vec<BlobDetail> = state
+            .blobs
+            .iter()
+            .filter(|((id, _, _), _)| *id == run_id)
+            .map(|((_, target, digest), snapshot)| BlobDetail {
+                target: target.clone(),
+                digest: digest.clone(),
+                size: snapshot.size,
+                state: snapshot.state.clone(),
+                attempts: snapshot.attempts,
+                updated_at: snapshot.updated_at,
+            })
+            .collect();
+        blobs.sort_by(|left, right| {
+            left.target
+                .cmp(&right.target)
+                .then_with(|| left.digest.cmp(&right.digest))
+        });
+        Ok(blobs)
+    }
+
+    async fn latest(&self, component: &str, version: &str) -> anyhow::Result<Option<RunSummary>> {
+        let state = self.inner.lock().expect("ledger poisoned");
+        Ok(state
+            .runs
+            .iter()
+            .filter(|run| run.component == component && run.version == version)
+            .max_by_key(|run| (run.started_at, run.id))
+            .cloned())
+    }
+
+    async fn object(&self, object: ObjectRecord<'_>) -> anyhow::Result<()> {
+        let mut state = self.inner.lock().expect("ledger poisoned");
+        state.objects.insert(
+            (
+                object.component.to_string(),
+                object.version.to_string(),
+                object.storage.to_string(),
+                object.key.to_string(),
+            ),
+            ObjectSnapshot {
+                size: object.size,
+                sha256: object.sha256.map(str::to_string),
+                state: object.state.to_string(),
+                updated_at: Utc::now(),
+            },
+        );
+        Ok(())
+    }
+
+    async fn objects(
+        &self,
+        component: &str,
+        version: Option<&str>,
+    ) -> anyhow::Result<Vec<ObjectDetail>> {
+        let state = self.inner.lock().expect("ledger poisoned");
+        let mut objects: Vec<ObjectDetail> = state
+            .objects
+            .iter()
+            .filter(|((item_component, item_version, _, _), _)| {
+                item_component == component
+                    && version.is_none_or(|expected| item_version == expected)
+            })
+            .map(
+                |((item_component, item_version, storage, key), snapshot)| ObjectDetail {
+                    component: item_component.clone(),
+                    version: item_version.clone(),
+                    storage: storage.clone(),
+                    key: key.clone(),
+                    size: snapshot.size,
+                    sha256: snapshot.sha256.clone(),
+                    state: snapshot.state.clone(),
+                    updated_at: snapshot.updated_at,
+                },
+            )
+            .collect();
+        objects.sort_by(|left, right| {
+            right
+                .version
+                .cmp(&left.version)
+                .then_with(|| left.storage.cmp(&right.storage))
+                .then_with(|| left.key.cmp(&right.key))
+        });
+        Ok(objects)
+    }
 }
 
 // ── PostgreSQL 实现 ─────────────────────────────────────────────────────────
@@ -255,7 +491,10 @@ mod pg {
     use sqlx::PgPool;
     use sqlx::postgres::PgPoolOptions;
 
-    use super::{Ledger, NewRun, RunSummary, TargetUpdate};
+    use super::{
+        BlobDetail, Ledger, NewRun, ObjectDetail, ObjectRecord, RunSummary, TargetDetail,
+        TargetUpdate,
+    };
 
     #[derive(Debug)]
     pub struct PgLedger {
@@ -432,6 +671,214 @@ mod pg {
                     message: row.message,
                     started_at: row.started_at,
                     finished_at: row.finished_at,
+                })
+                .collect())
+        }
+
+        async fn run(&self, run_id: i64) -> anyhow::Result<Option<RunSummary>> {
+            #[derive(sqlx::FromRow)]
+            struct Row {
+                id: i64,
+                component: String,
+                version: String,
+                source_digest: String,
+                state: String,
+                actor: String,
+                error_code: Option<String>,
+                message: Option<String>,
+                started_at: DateTime<Utc>,
+                finished_at: Option<DateTime<Utc>>,
+            }
+            let row = sqlx::query_as::<_, Row>(
+                "select id, component, version, source_digest, state, actor, error_code, message, \
+                 started_at, finished_at from hub_run where id = $1",
+            )
+            .bind(run_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| anyhow::anyhow!("run {run_id}: {err}"))?;
+            Ok(row.map(|row| RunSummary {
+                id: row.id,
+                component: row.component,
+                version: row.version,
+                source_digest: row.source_digest,
+                state: row.state,
+                actor: row.actor,
+                error_code: row.error_code,
+                message: row.message,
+                started_at: row.started_at,
+                finished_at: row.finished_at,
+            }))
+        }
+
+        async fn targets(&self, run_id: i64) -> anyhow::Result<Vec<TargetDetail>> {
+            #[derive(sqlx::FromRow)]
+            struct Row {
+                target: String,
+                state: String,
+                target_digest: Option<String>,
+                blobs_total: i32,
+                blobs_done: i32,
+                bytes_total: i64,
+                bytes_done: i64,
+                error: Option<String>,
+                updated_at: DateTime<Utc>,
+            }
+            let rows = sqlx::query_as::<_, Row>(
+                "select target, state, target_digest, blobs_total, blobs_done, bytes_total, \
+                 bytes_done, error, updated_at from hub_target where run_id = $1 order by target",
+            )
+            .bind(run_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| anyhow::anyhow!("targets of run {run_id}: {err}"))?;
+            Ok(rows
+                .into_iter()
+                .map(|row| TargetDetail {
+                    target: row.target,
+                    state: row.state,
+                    target_digest: row.target_digest,
+                    blobs_total: row.blobs_total.max(0) as usize,
+                    blobs_done: row.blobs_done.max(0) as usize,
+                    bytes_total: row.bytes_total.max(0) as u64,
+                    bytes_done: row.bytes_done.max(0) as u64,
+                    error: row.error,
+                    updated_at: row.updated_at,
+                })
+                .collect())
+        }
+
+        async fn blobs(&self, run_id: i64) -> anyhow::Result<Vec<BlobDetail>> {
+            #[derive(sqlx::FromRow)]
+            struct Row {
+                target: String,
+                digest: String,
+                size: i64,
+                state: String,
+                attempts: i32,
+                updated_at: DateTime<Utc>,
+            }
+            let rows = sqlx::query_as::<_, Row>(
+                "select target, digest, size, state, attempts, updated_at from hub_blob \
+                 where run_id = $1 order by target, digest",
+            )
+            .bind(run_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| anyhow::anyhow!("blobs of run {run_id}: {err}"))?;
+            Ok(rows
+                .into_iter()
+                .map(|row| BlobDetail {
+                    target: row.target,
+                    digest: row.digest,
+                    size: row.size.max(0) as u64,
+                    state: row.state,
+                    attempts: row.attempts,
+                    updated_at: row.updated_at,
+                })
+                .collect())
+        }
+
+        async fn latest(
+            &self,
+            component: &str,
+            version: &str,
+        ) -> anyhow::Result<Option<RunSummary>> {
+            #[derive(sqlx::FromRow)]
+            struct Row {
+                id: i64,
+                component: String,
+                version: String,
+                source_digest: String,
+                state: String,
+                actor: String,
+                error_code: Option<String>,
+                message: Option<String>,
+                started_at: DateTime<Utc>,
+                finished_at: Option<DateTime<Utc>>,
+            }
+            let row = sqlx::query_as::<_, Row>(
+                "select id, component, version, source_digest, state, actor, error_code, message, \
+                 started_at, finished_at from hub_run \
+                 where component = $1 and version = $2 order by started_at desc, id desc limit 1",
+            )
+            .bind(component)
+            .bind(version)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| anyhow::anyhow!("latest run: {err}"))?;
+            Ok(row.map(|row| RunSummary {
+                id: row.id,
+                component: row.component,
+                version: row.version,
+                source_digest: row.source_digest,
+                state: row.state,
+                actor: row.actor,
+                error_code: row.error_code,
+                message: row.message,
+                started_at: row.started_at,
+                finished_at: row.finished_at,
+            }))
+        }
+
+        async fn object(&self, object: ObjectRecord<'_>) -> anyhow::Result<()> {
+            sqlx::query(
+                "insert into hub_object (component, version, storage, key, size, sha256, state, updated_at) \
+                 values ($1, $2, $3, $4, $5, $6, $7, now()) \
+                 on conflict (component, version, storage, key) do update set \
+                    size = excluded.size, sha256 = excluded.sha256, state = excluded.state, \
+                    updated_at = now()",
+            )
+            .bind(object.component)
+            .bind(object.version)
+            .bind(object.storage)
+            .bind(object.key)
+            .bind(object.size as i64)
+            .bind(object.sha256)
+            .bind(object.state)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| anyhow::anyhow!("upsert object: {err}"))?;
+            Ok(())
+        }
+
+        async fn objects(
+            &self,
+            component: &str,
+            version: Option<&str>,
+        ) -> anyhow::Result<Vec<ObjectDetail>> {
+            #[derive(sqlx::FromRow)]
+            struct Row {
+                component: String,
+                version: String,
+                storage: String,
+                key: String,
+                size: i64,
+                sha256: Option<String>,
+                state: String,
+                updated_at: DateTime<Utc>,
+            }
+            let rows = sqlx::query_as::<_, Row>(
+                "select component, version, storage, key, size, sha256, state, updated_at \
+                 from hub_object where component = $1 and ($2::text is null or version = $2) \
+                 order by version desc, storage, key",
+            )
+            .bind(component)
+            .bind(version)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| anyhow::anyhow!("objects of {component}: {err}"))?;
+            Ok(rows
+                .into_iter()
+                .map(|row| ObjectDetail {
+                    component: row.component,
+                    version: row.version,
+                    storage: row.storage,
+                    key: row.key,
+                    size: row.size.max(0) as u64,
+                    sha256: row.sha256,
+                    state: row.state,
+                    updated_at: row.updated_at,
                 })
                 .collect())
         }

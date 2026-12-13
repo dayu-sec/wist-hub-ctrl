@@ -20,8 +20,10 @@ use tower::ServiceExt;
 
 use orion_variate::vars::EnvDict;
 use warp_hub_ctrl::config::Config;
-use warp_hub_ctrl::ledger::MemoryLedger;
+use warp_hub_ctrl::config_store::ConfigStore;
+use warp_hub_ctrl::ledger::{Ledger, MemoryLedger};
 use warp_hub_ctrl::oci::sha256_digest;
+use warp_hub_ctrl::poller;
 use warp_hub_ctrl::sync::{self, SyncRequest};
 
 // ── 假 registry ─────────────────────────────────────────────────────────────
@@ -91,6 +93,10 @@ impl Store {
     fn set_fail_blob_put(&self, digest: Option<&str>) {
         self.0.lock().unwrap().fail_blob_put = digest.map(str::to_string);
     }
+}
+
+async fn ping() -> StatusCode {
+    StatusCode::OK
 }
 
 fn insert_digest(response: &mut Response, digest: &str) {
@@ -166,6 +172,19 @@ async fn handle(
             let mut response = StatusCode::CREATED.into_response();
             insert_digest(&mut response, &digest);
             return response;
+        }
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+
+    if let Some(pos) = rest.find("/tags/list") {
+        if method == Method::GET {
+            let inner = store.0.lock().unwrap();
+            let tags: Vec<&String> = inner.tags.keys().collect();
+            return (
+                StatusCode::OK,
+                axum::Json(json!({"name": &rest[..pos], "tags": tags})),
+            )
+                .into_response();
         }
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -277,7 +296,10 @@ fn referenced_blobs(value: &Value) -> Vec<String> {
 async fn spawn() -> (String, Store) {
     let store = Store::default();
     let app = axum::Router::new()
-        .route("/v2", any(handle))
+        // 真实 registry 的 `/v2/` 是鉴权入口；客户端会先打一次（匿名也要 challenge）。
+        // 它没有路径参数，不能复用 `handle` 的 `Path<String>`。
+        .route("/v2", any(ping))
+        .route("/v2/", any(ping))
         .route("/v2/{*rest}", any(handle))
         .with_state(store.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -376,12 +398,25 @@ fn seed_source(store: &Store, tag: &str, marker: &str) -> Fixture {
 }
 
 fn config_for(source: &str, target: &str) -> Config {
+    // 多数用例要验「多个新 tag 都搬」，显式关掉 latest_only。
+    config_for_poller(
+        source,
+        target,
+        "tag_regex = \"^v[0-9]\"\nmax_per_round = 10\nlatest_only = false",
+    )
+}
+
+fn config_for_poller(source: &str, target: &str, poller: &str) -> Config {
     Config::parse_with(
         &format!(
             r#"
 [server]
 listen_addr = "127.0.0.1:0"
 token = "test-token"
+
+[poller]
+enabled = true
+{poller}
 
 [[sources]]
 component = "demo"
@@ -631,6 +666,523 @@ async fn plan_counts_missing_layers_without_writing_anything() {
 
 /// 管理面：没有令牌不给数据，令牌错了 401。
 #[tokio::test]
+async fn poller_syncs_only_matching_new_tags() {
+    enable_fast_retry();
+    let (source_url, source) = spawn().await;
+    let (target_url, target) = spawn().await;
+    let v1 = seed_source(&source, "v1", "a");
+    let v2 = seed_source(&source, "v2", "b");
+    // 不匹配 `^v[0-9]` 的 tag 不该被轮询搬走。
+    seed_source(&source, "latest", "c");
+    let config = config_for(&source_url, &target_url);
+    let ledger = MemoryLedger::new();
+
+    let first = poller::run_round(&config, &ledger).await.expect("round");
+    assert_eq!(first.discovered, 2, "{first:?}");
+    assert_eq!(first.started.len(), 2, "{first:?}");
+    assert_eq!(
+        target.tag_digest("v1").as_deref(),
+        Some(v1.index_digest.as_str())
+    );
+    assert_eq!(
+        target.tag_digest("v2").as_deref(),
+        Some(v2.index_digest.as_str())
+    );
+    assert!(target.tag_digest("latest").is_none());
+
+    // 第二轮：账本说已经同步过，零分发。
+    let second = poller::run_round(&config, &ledger).await.expect("round");
+    assert!(second.started.is_empty(), "{second:?}");
+    assert_eq!(second.skipped, 2, "{second:?}");
+
+    // 新增一个 tag：只补它。
+    seed_source(&source, "v3", "d");
+    let third = poller::run_round(&config, &ledger).await.expect("round");
+    assert_eq!(third.started.len(), 1, "{third:?}");
+    assert_eq!(third.started[0].tag, "v3");
+}
+
+#[tokio::test]
+async fn poller_latest_only_takes_the_highest_semver_including_prereleases() {
+    enable_fast_retry();
+    let (source_url, source) = spawn().await;
+    let (target_url, target) = spawn().await;
+    // 字典序里 v1.9.0 > v1.10.0，semver 里正好相反；v1.11.0-beta 比两者都新。
+    seed_source(&source, "v1.9.0", "a");
+    seed_source(&source, "v1.10.0", "b");
+    let beta = seed_source(&source, "v1.11.0-beta", "c");
+    let config = config_for_poller(
+        &source_url,
+        &target_url,
+        "tag_regex = \"^v\"\nlatest_only = true",
+    );
+    let ledger = MemoryLedger::new();
+
+    let round = poller::run_round(&config, &ledger).await.expect("round");
+    assert_eq!(round.discovered, 3, "{round:?}");
+    assert_eq!(round.started.len(), 1, "{round:?}");
+    assert_eq!(round.started[0].tag, "v1.11.0-beta");
+    assert_eq!(
+        target.tag_digest("v1.11.0-beta").as_deref(),
+        Some(beta.index_digest.as_str())
+    );
+    assert!(target.tag_digest("v1.10.0").is_none());
+    assert!(target.tag_digest("v1.9.0").is_none());
+
+    // 第二轮：最新的已经同步过，不回头补旧 tag。
+    let second = poller::run_round(&config, &ledger).await.expect("round");
+    assert!(second.started.is_empty(), "{second:?}");
+    assert!(target.tag_digest("v1.10.0").is_none());
+}
+
+#[tokio::test]
+async fn poller_reports_a_moved_tag_once_then_waits_for_a_human() {
+    enable_fast_retry();
+    let (source_url, source) = spawn().await;
+    let (target_url, _target) = spawn().await;
+    seed_source(&source, "v1", "a");
+    let config = config_for(&source_url, &target_url);
+    let ledger = MemoryLedger::new();
+
+    let first = poller::run_round(&config, &ledger).await.expect("round");
+    assert_eq!(first.started.len(), 1, "{first:?}");
+
+    // 源 tag 被重指：让 sync 报 `source_tag_moved`（只报一次）。
+    seed_source(&source, "v1", "b");
+    let second = poller::run_round(&config, &ledger).await.expect("round");
+    assert_eq!(second.failed, 1, "{second:?}");
+    let latest = ledger
+        .latest("demo", "v1")
+        .await
+        .expect("latest")
+        .expect("run");
+    assert_eq!(latest.error_code.as_deref(), Some("source_tag_moved"));
+
+    // 失败不自动重试：否则下一轮会把漂移后的 digest 当成基线，等于静默接受。
+    let third = poller::run_round(&config, &ledger).await.expect("round");
+    assert_eq!(third.failed, 0, "{third:?}");
+    assert!(third.started.is_empty(), "{third:?}");
+}
+
+#[tokio::test]
+async fn healthz_reports_the_poller_state() {
+    let config = Config::parse_with(
+        r#"
+[server]
+token = "s3cret"
+
+[poller]
+enabled = true
+interval_secs = 15
+
+[[sources]]
+component = "demo"
+registry = "example.invalid"
+repository = "dayu-sec/demo"
+"#,
+        &EnvDict::new(),
+    )
+    .expect("config");
+    let app = warp_hub_ctrl::http::router(warp_hub_ctrl::http::AppState {
+        config: Arc::new(ConfigStore::in_memory(config)),
+        ledger: Arc::new(MemoryLedger::new()),
+        credentials: None,
+    });
+
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/healthz")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let value: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(value["poller"]["enabled"], true);
+    assert_eq!(value["poller"]["interval_secs"], 15);
+}
+
+#[tokio::test]
+async fn run_detail_exposes_targets_and_blobs() {
+    enable_fast_retry();
+    let (source_url, source) = spawn().await;
+    let (target_url, _target) = spawn().await;
+    let fixture = seed_source(&source, "v1", "a");
+    let config = config_for(&source_url, &target_url);
+    let ledger = Arc::new(MemoryLedger::new());
+
+    let report = sync::run(&config, ledger.as_ref(), request())
+        .await
+        .expect("sync");
+    assert!(report.all_ok(), "{report:?}");
+    let latest = ledger
+        .latest("demo", "v1")
+        .await
+        .expect("latest")
+        .expect("run");
+
+    let app = warp_hub_ctrl::http::router(warp_hub_ctrl::http::AppState {
+        config: Arc::new(ConfigStore::in_memory(config)),
+        ledger: ledger.clone(),
+        credentials: None,
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(format!("/api/syncs/{}", latest.id))
+                .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let value: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(value["run"]["state"], "ok");
+    assert_eq!(value["targets"][0]["target"], "tcr");
+    assert_eq!(value["targets"][0]["state"], "ok");
+    assert_eq!(value["targets"][0]["target_digest"], fixture.index_digest);
+    assert_eq!(
+        value["targets"][0]["blobs_total"],
+        fixture.blob_digests.len()
+    );
+    assert_eq!(
+        value["blobs"].as_array().expect("blobs").len(),
+        fixture.blob_digests.len()
+    );
+    let blob = &value["blobs"][0];
+    assert!(
+        blob["digest"]
+            .as_str()
+            .expect("digest")
+            .starts_with("sha256:")
+    );
+    assert_eq!(blob["state"], "uploaded");
+    assert_eq!(blob["attempts"], 1);
+
+    let missing = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/syncs/999999")
+                .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn adding_a_source_updates_the_live_configuration() {
+    let config = Config::parse_with(
+        r#"
+[server]
+token = "s3cret"
+
+[[targets]]
+name = "tcr"
+registry = "example.invalid"
+namespace = "cloud"
+"#,
+        &EnvDict::new(),
+    )
+    .expect("config");
+    let app = warp_hub_ctrl::http::router(warp_hub_ctrl::http::AppState {
+        config: Arc::new(ConfigStore::in_memory(config)),
+        ledger: Arc::new(MemoryLedger::new()),
+        credentials: None,
+    });
+
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/sources")
+                .header(axum::http::header::AUTHORIZATION, "Bearer s3cret")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"repo":"https://github.com/dayu-sec/new-service"}"#,
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let created: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(created["source"]["component"], "new-service");
+    assert_eq!(created["source"]["image"], "ghcr.io/dayu-sec/new-service");
+    // 没配 [github] token / [[storage]]：默认不自动开 Release 包。
+    assert_eq!(created["source"]["releases"], false);
+    assert!(
+        created["notes"]
+            .as_array()
+            .expect("notes")
+            .iter()
+            .any(|note| note.as_str().unwrap_or_default().contains("Release 包")),
+        "{created}"
+    );
+
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/targets")
+                .header(axum::http::header::AUTHORIZATION, "Bearer s3cret")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let value: Value = serde_json::from_slice(&body).expect("json");
+    assert!(
+        value["sources"]
+            .as_array()
+            .expect("sources")
+            .iter()
+            .any(|source| source["component"] == "new-service"),
+        "{value}"
+    );
+}
+
+#[tokio::test]
+async fn targets_report_their_own_storage_without_secrets() {
+    let config = Config::parse_with(
+        r#"
+[server]
+token = "s3cret"
+
+[[targets]]
+name = "txc"
+registry = "example.invalid"
+namespace = "cloud"
+
+[targets.storage]
+kind = "cos"
+region = "ap-guangzhou"
+bucket = "wist-demo"
+prefix = "warp-hub"
+secret_id = "AKIDtest"
+secret_key = "secret"
+"#,
+        &EnvDict::new(),
+    )
+    .expect("config");
+    let app = warp_hub_ctrl::http::router(warp_hub_ctrl::http::AppState {
+        config: Arc::new(ConfigStore::in_memory(config)),
+        ledger: Arc::new(MemoryLedger::new()),
+        credentials: None,
+    });
+
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/targets")
+                .header(axum::http::header::AUTHORIZATION, "Bearer s3cret")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let value: Value = serde_json::from_slice(&body).expect("json");
+    let storage = &value["targets"][0]["storage"];
+    // 存储属于 target：名字自动取 target 名，地址按云推导。
+    assert_eq!(storage["name"], "txc");
+    assert_eq!(storage["target"], "txc");
+    assert_eq!(storage["kind"], "cos");
+    assert_eq!(
+        storage["endpoint"],
+        "https://wist-demo.cos.ap-guangzhou.myqcloud.com"
+    );
+    assert_eq!(storage["has_credentials"], true);
+    // 只给地址，不回声凭据。
+    assert!(storage.get("secret_id").is_none(), "{storage}");
+    assert!(storage.get("secret_key").is_none(), "{storage}");
+}
+
+#[tokio::test]
+async fn component_downloads_expose_images_and_signed_package_urls() {
+    let config = Config::parse_with(
+        r#"
+[server]
+token = "s3cret"
+
+[[storage]]
+name = "tx-cos"
+kind = "cos"
+region = "ap-hongkong"
+bucket = "demo-bucket"
+prefix = "warp-hub"
+secret_id = "AKIDtest"
+secret_key = "secret"
+
+[[sources]]
+component = "demo"
+registry = "ghcr.io"
+repository = "dayu-sec/demo"
+
+[[targets]]
+name = "tcr"
+registry = "example.invalid"
+namespace = "cloud"
+"#,
+        &EnvDict::new(),
+    )
+    .expect("config");
+    let ledger = Arc::new(MemoryLedger::new());
+    ledger
+        .object(warp_hub_ctrl::ledger::ObjectRecord {
+            component: "demo",
+            version: "v1",
+            storage: "tx-cos",
+            key: "warp-hub/demo/v1/agent.tar.gz",
+            size: 7,
+            sha256: Some("abc123"),
+            state: "ok",
+        })
+        .await
+        .expect("object");
+    let app = warp_hub_ctrl::http::router(warp_hub_ctrl::http::AppState {
+        config: Arc::new(ConfigStore::in_memory(config)),
+        ledger: ledger.clone(),
+        credentials: None,
+    });
+
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/components")
+                .header(axum::http::header::AUTHORIZATION, "Bearer s3cret")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let components: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(components["components"][0]["component"], "demo");
+
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/components/demo/downloads?version=v1&expires=120")
+                .header(axum::http::header::AUTHORIZATION, "Bearer s3cret")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let downloads: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(downloads["component"], "demo");
+    assert_eq!(downloads["version"], "v1");
+    assert_eq!(
+        downloads["images"][0]["reference"],
+        "ghcr.io/dayu-sec/demo:v1"
+    );
+    assert_eq!(
+        downloads["images"][1]["reference"],
+        "example.invalid/cloud/demo:v1"
+    );
+    assert_eq!(downloads["packages"][0]["file"], "agent.tar.gz");
+    let url = downloads["packages"][0]["url"]
+        .as_str()
+        .expect("package url");
+    assert!(
+        url.starts_with(
+            "https://demo-bucket.cos.ap-hongkong.myqcloud.com/warp-hub/demo/v1/agent.tar.gz?"
+        ),
+        "{url}"
+    );
+    assert!(url.contains("q-signature="), "{url}");
+    assert_eq!(
+        downloads["packages"][0]["download_path"],
+        "/api/downloads/demo/v1/agent.tar.gz?storage=tx-cos"
+    );
+    assert_eq!(
+        downloads["packages"][0]["endpoint"],
+        "https://demo-bucket.cos.ap-hongkong.myqcloud.com"
+    );
+    assert_eq!(downloads["packages"][0]["bucket"], "demo-bucket");
+    assert_eq!(downloads["packages"][0]["provider"], "cos");
+    assert_eq!(
+        downloads["packages"][0]["access_token_type"],
+        "presigned_url"
+    );
+    assert_eq!(downloads["packages"][0]["access_token"], url);
+
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/storages")
+                .header(axum::http::header::AUTHORIZATION, "Bearer s3cret")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let storages: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(storages["storages"][0]["name"], "tx-cos");
+    assert_eq!(
+        storages["storages"][0]["endpoint"],
+        "https://demo-bucket.cos.ap-hongkong.myqcloud.com"
+    );
+    assert!(storages["storages"][0].get("secret_id").is_none());
+    assert!(storages["storages"][0].get("secret_key").is_none());
+
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/downloads/demo/v1/agent.tar.gz?storage=tx-cos")
+                .header(axum::http::header::AUTHORIZATION, "Bearer s3cret")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let location = response
+        .headers()
+        .get(axum::http::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .expect("location");
+    assert!(location.contains("q-signature="), "{location}");
+}
+
+#[tokio::test]
 async fn management_api_requires_the_admin_token() {
     let source = Config::parse_with(
         r#"
@@ -646,8 +1198,9 @@ namespace = "cloud"
     )
     .expect("config");
     let state = warp_hub_ctrl::http::AppState {
-        config: Arc::new(source),
+        config: Arc::new(ConfigStore::in_memory(source)),
         ledger: Arc::new(MemoryLedger::new()),
+        credentials: None,
     };
     let app = warp_hub_ctrl::http::router(state);
 

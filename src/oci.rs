@@ -214,6 +214,51 @@ impl Registry {
         })
     }
 
+    /// 列出仓库的 tag：`GET /v2/<repo>/tags/list`，跟 `Link: <…>; rel="next"` 翻页。
+    ///
+    /// 轮询只需要这一条读接口（不碰 GitHub API）：ghcr / Harbor / TCR 都实现了
+    /// OCI Distribution 的 tags list，认证走同一套 Bearer 交换。
+    pub async fn tags_list(&self, repo: &str) -> Result<Vec<String>, OciError> {
+        const PAGE: usize = 1000;
+        // 一万个 tag 以上就不再翻：版本仓库不会有这么多，继续翻只能是分页参数没被支持。
+        const MAX_PAGES: usize = 10;
+        let mut tags = Vec::new();
+        let mut last: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let path = match &last {
+                Some(last) => format!("/v2/{repo}/tags/list?n={PAGE}&last={last}"),
+                None => format!("/v2/{repo}/tags/list?n={PAGE}"),
+            };
+            let response = self
+                .send(repo, "pull", || {
+                    self.http.get(format!("{}{path}", self.root))
+                })
+                .await?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(self.status_error(status, &path, response).await);
+            }
+            let next = response
+                .headers()
+                .get(reqwest::header::LINK)
+                .and_then(|value| value.to_str().ok())
+                .and_then(last_from_link);
+            let value: serde_json::Value = response.json().await?;
+            if let Some(items) = value.get("tags").and_then(|v| v.as_array()) {
+                tags.extend(
+                    items
+                        .iter()
+                        .filter_map(|tag| tag.as_str().map(str::to_string)),
+                );
+            }
+            match next {
+                Some(next) => last = Some(next),
+                None => return Ok(tags),
+            }
+        }
+        Ok(tags)
+    }
+
     /// 目标端是否已有这个 blob。只看 200/404：其它状态一律当错（401 不能当「没有」）。
     pub async fn blob_exists(&self, repo: &str, digest: &str) -> Result<bool, OciError> {
         let path = format!("/v2/{repo}/blobs/{digest}");
@@ -358,28 +403,32 @@ impl Registry {
     }
 
     /// 拿到本次请求该用的认证头（必要时做 token 交换并缓存）。
+    ///
+    /// **匿名也要交换 token**：ghcr 对公开包同样回 `401 + Bearer realm=…`，
+    /// 直接不带认证头请求永远 401。只有源上配了凭据时才可能落到 Basic。
     async fn authorize(&self, repo: &str, actions: &str) -> Result<AuthHeader, OciError> {
-        let Some(config) = self.auth.as_ref() else {
-            return Ok(AuthHeader::None);
-        };
-        if let Auth::Bearer(token) = config {
+        if let Some(Auth::Bearer(token)) = self.auth.as_ref() {
             return Ok(AuthHeader::Bearer(token.clone()));
         }
         let key = (repo.to_string(), actions.to_string());
         {
             let state = self.state.lock().expect("auth state poisoned");
-            if state.basic_ok {
+            if self.auth.is_some() && state.basic_ok {
                 return Ok(AuthHeader::Basic);
             }
-            if let Some(cached) = state.tokens.get(&key) {
-                if cached.expires_at > Instant::now() {
-                    return Ok(AuthHeader::Bearer(cached.token.clone()));
-                }
+            if let Some(cached) = state.tokens.get(&key)
+                && cached.expires_at > Instant::now()
+            {
+                return Ok(AuthHeader::Bearer(cached.token.clone()));
             }
         }
         let Some((realm, service)) = self.challenge().await? else {
-            // `/v2/` 直接 200：Basic 就够。
-            return Ok(AuthHeader::Basic);
+            // `/v2/` 直接 200：配了凭据就发 Basic；匿名就什么都不带。
+            return Ok(if self.auth.is_some() {
+                AuthHeader::Basic
+            } else {
+                AuthHeader::None
+            });
         };
         let token = self.fetch_token(&realm, &service, repo, actions).await?;
         Ok(AuthHeader::Bearer(token))
@@ -537,6 +586,18 @@ fn quoted_field(header: &str, name: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+/// 从 `Link: </v2/x/tags/list?n=1000&last=v1>; rel="next"` 里取下一页的 `last`。
+fn last_from_link(header: &str) -> Option<String> {
+    let start = header.find('<')? + 1;
+    let end = header[start..].find('>')? + start;
+    let url = &header[start..end];
+    let (_, query) = url.split_once('?')?;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("last="))
+        .map(str::to_string)
+}
+
 fn ensure_leading_slash(value: &str) -> String {
     if value.starts_with('/') {
         value.to_string()
@@ -576,6 +637,17 @@ mod tests {
             quoted_field(header, "scope"),
             Some("repository:dayu-sec/x:pull".to_string())
         );
+    }
+
+    #[test]
+    fn next_page_last_is_parsed_from_the_link_header() {
+        let header = r#"</v2/x/tags/list?n=1000&last=v0.9.0>; rel="next""#;
+        assert_eq!(last_from_link(header).as_deref(), Some("v0.9.0"));
+        assert_eq!(
+            last_from_link(r#"<https://ghcr.io/v2/a/tags/list?last=v1>"#).as_deref(),
+            Some("v1")
+        );
+        assert_eq!(last_from_link("garbage"), None);
     }
 
     #[test]

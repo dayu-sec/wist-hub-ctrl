@@ -1,5 +1,115 @@
 # CHANGELOG
 
+## 0.1.0-alpha · 2026-12-13
+
+### 新增（管理面接入 `wist-cred`）
+
+- `[credentials]`：`file = <cred.toml>` / `listen_addr`（默认 `0.0.0.0:3103`）/ `store_path` /
+  `required_roles`（默认 `["admin"]`）。cred.toml 的 `[identity]` + `[verify]` 是唯一来源，
+  不在主配置里二次抄写；材料缺失 / 链不对启动期直接失败。
+- 管理面 `Authorization: Bearer wcr_…`：摘要 → 角色 → 401 / 403；`read` 角色可认证但进不了管理面。
+- `[server] token` 降为 break-glass（命中打 warn）；`[credentials]` 与 token 至少要配一个。
+- `/healthz` 新增 `credentials: { enabled, audience, registered }`；摘要表只存 sha256、不进 PG。
+
+### 调整（对象存储归属 target）
+
+- 对象存储从全局 `[[storage]]` 改为 target 子表 `[targets.storage]`：一朵云（target）
+  配自己的对象存储（腾讯 = COS，阿里 = OSS）。存储名自动取 target 名，`Source.storage`
+  与下载面的 `storage` 字段写的也是 target 名。
+- 顶层 `[[storage]]` 保留为全局 / 兼容写法（`GET /api/storages` 里 `target = null`）；
+  与 target 存储重名会在加载时拒绝。
+- `GET /api/targets` 的每个 target 新增 `storage`（`name/target/kind/region/bucket/prefix/endpoint/has_credentials`，
+  不含凭据），`GET /api/storages` 补 `target` 字段。
+
+### 调整（运行期源的覆盖层目录）
+
+- 覆盖层从 `<config>.d/sources/<component>.toml` 改为**主配置同级**的
+  `<配置名>.d/<component>.toml`；推荐布局 `conf/sync-hub.toml` + `conf/sync-hub.d/`。
+- 文件内容不变（`[[sources]]` 片段），旧的运行期文件需要移到新目录；启动时自动合并。
+
+### 新增（P1：对象存储地址）
+
+- `GET /api/storages`：`kind / region / bucket / prefix / endpoint / has_credentials`；
+  不回声 `secret_id` / `secret_key`。
+- 下载面包项新增 `provider / region / endpoint / bucket / prefix` 与
+  `access_token_type="presigned_url"` + `access_token`（短期预签名 URL）。
+
+### 修复（P1：Release tag 与镜像 tag 的 `v` 前缀差异）
+
+- `Github::release_by_tag` 精确 tag 404 后回退试一次另一形式（`0.39.0-alpha` ↔ `v0.39.0-alpha`）；
+  对象 key / `hub_object.version` 仍用传入的镜像 tag，下载面按同一 version 能查到。
+- 覆盖 `warp-parse` 这类 ghcr 不带 `v`、GitHub Release 带 `v` 的仓库。
+
+### 新增（P1：接口清单）
+
+- `GET /api/meta`：自述接口清单（方法 / 路径 / 说明 / 是否鉴权 / 探测方式 / 是否外部），
+  供 `warp-hub-web` 的「接口自检」页渲染，避免文档与实现各写一份。
+
+### 新增（P1：组件下载地址）
+
+- `GET /api/components`：配置里的源 + 最近一次分发。
+- `GET /api/components/{component}/downloads?version=&expires=`：镜像引用（源 + 各目标）+
+  `hub_object` 里的包（COS v5 / OSS V4 预签名 GET URL）；`version` 省略取最近 run / 最新对象。
+- `GET /api/downloads/{component}/{version}/{file}?storage=&expires=`：302 到现签 URL。
+  `expires` 默认 300s（30–3600）；三个接口都要求管理面 token。
+- 账本新增 `objects(component, version)` 读方法（内存 + PG）；内存对象快照补 `updated_at`。
+- COS / OSS 客户端新增 `presign_get`；OSS 预签名**真机未验证**。
+
+### 新增（P1：源详情与制品探测）
+
+- `GET /api/sources/{component}/artifacts`：registry `tags/list`（semver 排序取最新 30）+ GitHub Releases
+  （最近 10 个）及其 assets；两边独立失败，错误分别落在 `image.error` / `release_error`。
+- `/api/targets` 的 source 信息补全 `registry` / `repository` / `releases` / `storage` / `has_credentials`，
+  供 Web 源详情页展示（仍不回声凭据）。
+
+### 新增（P1：运行期添加源）
+
+- `POST /api/sources`：校验 → 写主配置同级的 `<配置名>.d/<component>.toml`（0600）覆盖层 → 热更新内存快照。
+  最简请求体 `{repo}`：组件名取仓库名、镜像取 `ghcr.io/owner/repo`，Release 包在配了
+  `[github] token` + target 下的 `[targets.storage]` 时自动开启；分字段写法仍保留。
+- `Config::load` 启动时合并覆盖层；不直接改写主配置，失败时运行中的配置不变。
+- 配置快照改为 `ConfigStore`（`Arc<Config>` + 读写锁）；poll / sync / 管理面每轮取快照，
+  新源下一轮轮询就生效，不需要重启。
+- 重复组件 409 `source_exists`，字段 / storage 校验失败 400 `invalid_source`，写盘失败 500 `config_write_failed`。
+
+### 新增（P1：管理面单次同步详情）
+
+- `GET /api/syncs/{id}`：返回 `run` + 每个 target 的快照（digest / 层 / 字节 / 错误）+ 逐层状态
+  （`hub_target` / `hub_blob`），供 `warp-hub-web` 详情页使用。
+- 账本新增读方法 `run` / `targets` / `blobs`（内存与 PG 同步）；内存实现现在也保留 blob 的
+  `size / state / attempts / updated_at`。
+
+### 新增（P1：Release 包 → 阿里 OSS）
+
+- `[[storage]] kind = "oss"`：阿里云 OSS 的 V4 签名（`OSS4-HMAC-SHA256`），
+  与 COS 共用 `secret_id` / `secret_key`（即 AccessKey ID / Secret）与 `<prefix>/<component>/<version>/<file>` 的 key 布局。
+- 目标端 `HEAD` + 大小一致跳过、流式上传、失败只影响单个资产；`hub_object` 审计不变。
+- 存储客户端收口到 `ObjectStore`（`cos` / `oss` 两个分支），后续加 S3 只多一条分支。
+- 契约测试：对着假 OSS 验 V4 签名、上传与第二轮零 PUT；另用官方文档的规范化请求哈希做单元回归。
+
+### 新增（P1：Release 包 → 腾讯 COS）
+
+- `warp-hub-ctrl package --component X --tag vY [--storage name]`：从 GitHub Release 拉资产，
+  流式传到 `[[storage]]`；P1 只实现 `kind = "cos"`。
+- 轮询钩子：源上 `releases = true` 时，镜像同步后自动跑同一个 tag 的包同步。
+- 幂等看目标端（COS `HEAD` + 大小一致就跳过）；账本新增 `hub_object`（migration 0002）。
+- 配置：`[github]`（api / token）、`[[storage]]`（cos：region / bucket / prefix /
+  secret_id / secret_key）；源上 `releases` / `storage`。
+
+### 新增（P1：定时轮询）
+
+- **`[poller]`**：`serve` 时后台按 `interval_secs`（默认 60s）读源 registry 的
+  `GET /v2/<repo>/tags/list`，发现新 tag 自动触发分发；新增 `poll` 子命令跑单轮。
+- **去重靠账本**（`Ledger::latest`）：`ok` 且源 digest 未变 → 跳过；`failed` → 不自动重试
+  （等人工 `sync` / `retry`，避免把 tag 漂移当成新基线而静默接受）；`running` 超过
+  `stale_running_secs`（默认 1h）才当崩溃遗留重跑。
+- **「最新制品」**：`latest_only`（默认开）每个订阅项只搬 semver 最大的那个 tag；
+  `v1.10.0` > `v1.9.0`，`-alpha` / `-beta` 按 semver 规则参与比较并照常分发；
+  非 semver tag 回退字典序。关掉后按版本从新到旧、受 `max_per_round` 约束（回填用）。
+- **范围与节奏**：`tag_regex`（搜索式 regex）、`max_per_round`（默认 5）、`targets`。
+- 为什么不接 GitHub webhook：HK 主机「只出不进」（设计稿 §4.6）；
+  需要秒级时再按窄入站方案接入，并保留低频轮询对账。
+
 ## 0.1.0 · 2026-11-28
 
 ### 新增（P0：镜像分发 + 账本 + CLI）

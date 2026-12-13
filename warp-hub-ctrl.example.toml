@@ -2,17 +2,65 @@
 #
 # 凭据只写 `${SEC_XXX}`（从 `WARP_HUB_SEC_FILE` 指向的密钥文件读，环境变量可覆盖；
 # 变量缺失会在加载期报错并点名），不要在这里落明文。
+#
+# 运行期新增的源（`warp-hub-web` 的「添加源」）写到同级的
+# `<配置名>.d/<component>.toml`（0600），启动时自动合并；
+# 推荐布局：`conf/sync-hub.toml` + `conf/sync-hub.d/`。
+# 不需要手工改本文件的 [[sources]]。
 # 设计见 `wist-design/doc/design/foundation/artifact-and-image-distribution.md`。
 
 [server]
 # HK 主机上默认只绑回环；管理面走 VPN / 内网。
 listen_addr = "127.0.0.1:19300"
-# 管理面令牌：**必须配**（`serve` 没有它拒绝启动）。
+# break-glass 管理口令：配了就只能应急用（命中打 warn）；
+# 日常入口应该走下面的 `[credentials]`（wist-cred 签发）。两者至少配一个。
 token = "${SEC_WARP_HUB_ADMIN_TOKEN}"
+
+# ── 管理面访问凭据（wist-cred 的验证方 X）────────────────────────────────
+# 材料全部来自接入命令落的 `cred.toml`（`[identity]` + `[verify]`）；这里只写一句 `file`。
+# 接入命令（在 warp-hub 主机、栈根目录跑）：
+#   curl -fsSLk 'https://cred.example.com:4444/enroll/wot_…/join.sh' \
+#     | bash -s -- --dir './identity/hub/cred' --roles admin,read
+# 部署时记得在 wist-cred 侧把本服务的收数地址登记成
+#   https://<warp-hub 主机>:3103/api/v1/internal/credentials
+# 配了这一段之后：管理面先认 `wcr_…` 凭据 token，`[server] token` 仅作 break-glass。
+# [credentials]
+# file = "./identity/hub/cred/cred.toml"
+# cred 推送摘要的 mTLS 监听（cred 要能连到这里）。
+# listen_addr = "0.0.0.0:3103"
+# 摘要表落盘（只存 sha256）；省略 = `cred.toml` 同目录的 `credentials.json`。
+# 相对路径按 `cred.toml` 所在目录解。
+# store_path = "credentials.json"
+# 进管理面需要的角色（命中一个即可）。
+# required_roles = ["admin"]
 
 [ledger]
 # PG 账本；不配 = 内存账本（只用于本地联调，重启即丢）。
 database_url = "${SEC_WARP_HUB_DB_URL}"
+
+# ── 轮询：从源 registry 的 tags/list 发现新 tag（只出不进，不需要 webhook）─────
+# `enabled` 只控制 `serve` 里的后台轮询；`poll` 子命令不受它限制（手工跑一轮）。
+[poller]
+enabled = true
+# 两轮间隔；低于 10 按 10 算。
+interval_secs = 60
+# 只认版本 tag（Rust regex，搜索式）；不写 = 全部 tag。
+tag_regex = "^v[0-9]"
+# 每个订阅项只搬 semver 最大的那个 tag（含 -alpha / -beta）；
+# 关掉 = 所有新 tag 按版本从新到旧搬（回填时用）。
+latest_only = true
+# `latest_only = false` 时每轮最多自动触发几次分发。
+max_per_round = 5
+# 只对这些目标分发；不写 = 全部。
+# targets = ["tcr"]
+# `running` 超过这个秒数视为上次进程崩了留下的，按可重跑处理。
+stale_running_secs = 3600
+
+# ── GitHub：读 Release 资产（包同步用；公开仓库可省略 token）────────────────
+[github]
+api = "https://api.github.com"
+# 私有仓库需要（contents:read）；公开仓库删掉这行即可。
+# token = "${SEC_GITHUB_TOKEN}"
 
 # ── 源：只有登记过的组件能被分发（allowlist） ─────────────────────────────
 [[sources]]
@@ -22,8 +70,11 @@ repository = "dayu-sec/wist-field-api"
 # 公开包可以省略凭据；私有包用 GitHub PAT（read:packages）。
 # username = "seeker-zuo"
 # password = "${SEC_GITHUB_TOKEN}"
+# 同时同步该 tag 的 GitHub Release 资产到对象存储（P1）。
+# releases = true
+# storage = ["tcr"]   # 选某个 target 的包存储；省略 = 全部 target 存储
 
-# ── 目标：多云，各自凭据 / 并发 ──────────────────────────────────────────
+# ── 目标：镜像去向 + 该云配套的对象存储（腾讯 S3 = COS）──────────────────
 [[targets]]
 name = "tcr"
 registry = "dy-sec.tencentcloudcr.com"
@@ -31,12 +82,51 @@ namespace = "cloud"
 username = "${SEC_TCR_USERNAME}"
 password = "${SEC_TCR_PASSWORD}"
 
+# 腾讯 COS：Release 包（二进制）的落点，属于 tcr 这个 target；
+# 上传 host = https://<bucket>.cos.<region>.myqcloud.com
+[targets.storage]
+kind = "cos"
+region = "ap-guangzhou"
+bucket = "wist-1347593047"
+prefix = "warp-hub"
+secret_id = "${SEC_TX_COS_SECRET_ID}"
+secret_key = "${SEC_TX_COS_SECRET_KEY}"
+
+# 阿里云：镜像走 ACR，包走 OSS（OSS 就是阿里这边的「S3」）
 # [[targets]]
 # name = "acr"
 # registry = "registry.cn-hongkong.aliyuncs.com"
 # namespace = "dayu"
 # username = "${SEC_ACR_USERNAME}"
 # password = "${SEC_ACR_PASSWORD}"
+#
+# [targets.storage]
+# kind = "oss"
+# region = "cn-hongkong"
+# bucket = "warp-hub-artifacts"
+# prefix = "warp-hub"
+# secret_id = "${SEC_ALI_OSS_ACCESS_KEY_ID}"
+# secret_key = "${SEC_ALI_OSS_ACCESS_KEY_SECRET}"
+
+# 顶层 [[storage]] 仍兼容（全局存储），但推荐挂在 target 下。
+
+# [[targets]]
+# name = "acr"
+# registry = "registry.cn-hongkong.aliyuncs.com"
+# namespace = "dayu"
+# username = "${SEC_ACR_USERNAME}"
+# password = "${SEC_ACR_PASSWORD}"
+
+# AWS ECR（P2，暂不承诺）：私有仓库必须预建（push 不会自动创建）。凭据是 12h 的临时
+# token，自动续期属于 P2 的「凭据插件」；P1 不做 AWS，手工注入短期 token 仅用于试跑。
+# 仓库路径 = `<namespace>/<源仓最后一段>`；省略 namespace 会沿用源仓的 `owner/repo`，
+# 需要裸 `<repo>` 时必须让 ECR 仓库名与之一致（见设计稿 §15 #10）。
+# [[targets]]
+# name = "ecr"
+# registry = "123456789012.dkr.ecr.ap-southeast-1.amazonaws.com"
+# namespace = "wist"
+# username = "AWS"
+# password = "${SEC_ECR_TOKEN}"
 
 # [[targets]]
 # name = "site-harbor"

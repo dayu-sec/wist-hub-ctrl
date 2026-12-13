@@ -184,7 +184,7 @@ pub async fn run(
     })
 }
 
-fn source_registry(source: &Source) -> anyhow::Result<Registry> {
+pub(crate) fn source_registry(source: &Source) -> anyhow::Result<Registry> {
     let auth = match (&source.username, &source.password) {
         (Some(username), Some(password)) => Some(Auth::Basic {
             username: username.clone(),
@@ -435,24 +435,28 @@ async fn sync_target(
 
     let registry_ref = &registry;
     let repo_ref = &repo;
-    let tasks = futures_util::stream::iter(tree.blobs.iter().map(|(digest, size)| {
-        let digest = digest.clone();
-        let size = *size;
-        async move {
-            let existed = registry_ref.blob_exists(repo_ref, &digest).await?;
-            if existed {
-                return Ok::<_, OciError>((digest, size, false));
-            }
-            upload_with_retry(
-                source_registry,
-                &source.repository,
-                registry_ref,
-                repo_ref,
-                &digest,
-            )
-            .await?;
-            Ok((digest, size, true))
+    // 先把 (digest, size) 拷成 owned：让闭包不持有引用，避免调用方把整条
+    // future `tokio::spawn` 出去时撞上 rustc 的
+    // “implementation of `FnOnce` is not general enough”（引用元组的 HRTB 推断缺陷）。
+    let blobs: Vec<(String, u64)> = tree
+        .blobs
+        .iter()
+        .map(|(digest, size)| (digest.clone(), *size))
+        .collect();
+    let tasks = futures_util::stream::iter(blobs.into_iter().map(|(digest, size)| async move {
+        let existed = registry_ref.blob_exists(repo_ref, &digest).await?;
+        if existed {
+            return Ok::<_, OciError>((digest, size, false));
         }
+        upload_with_retry(
+            source_registry,
+            &source.repository,
+            registry_ref,
+            repo_ref,
+            &digest,
+        )
+        .await?;
+        Ok((digest, size, true))
     }))
     .buffer_unordered(concurrency);
 
