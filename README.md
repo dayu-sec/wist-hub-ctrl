@@ -87,6 +87,8 @@ ctrl 自动推导：
 
 WEB 会定期在浏览器里真实请求这些只看不写的接口：
 
+- 探活由**服务端**发起（listener / 鉴权闸 / 对外 TLS）；TLS 会读叶证书到期时间，
+  ≤30 天报 `warning`；
 - 内部接口每 **30s**；GitHub / registry 外部接口每 **5 分钟**；
 - `POST /api/sources` 与需要具体文件的 `GET /api/downloads/...` 不自动探测；
 - 4xx 里的「无数据」类响应（`version_required` / `run_not_found` / `artifact_not_found` /

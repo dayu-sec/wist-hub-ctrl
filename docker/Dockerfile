@@ -15,10 +15,11 @@ LABEL org.opencontainers.image.source="https://github.com/dayu-sec/warp-hub-ctrl
 LABEL org.opencontainers.image.description="Artifact and image distribution: ghcr → multi-cloud registries"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 
-# 运行时只需要根证书（各云 registry 的 TLS）与静态 busybox（供编排做健康检查）。
+# 运行时需要：根证书（各云 registry 的 TLS）、静态 busybox（编排健康检查）、
+# openssl（对外 TLS 探活读入口证书的到期时间；只读元数据，不参与信任判定）。
 # uid 固定 10001：stack 里的配置与 sec-value.yml 按这个 uid 授权。
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates busybox-static \
+    && apt-get install -y --no-install-recommends ca-certificates busybox-static openssl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 10001 -s /usr/sbin/nologin wist
 

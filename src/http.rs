@@ -1309,16 +1309,51 @@ async fn probe_open_surface(open: &OpenConfig, checked_at_ms: i64) -> Vec<Value>
                 Some(tls) => match tls.get(&url).send().await {
                     Ok(response) => {
                         let status = response.status().as_u16();
+                        let base = base.to_string();
+                        let cert =
+                            tokio::task::spawn_blocking(move || read_leaf_certificate(&base))
+                                .await
+                                .ok()
+                                .flatten();
+                        let (tone, detail) = if status != 200 {
+                            (
+                                "unavailable",
+                                format!("用系统信任链访问 {url} → {status}（入口没有返回 200）"),
+                            )
+                        } else {
+                            match cert {
+                                Some((subject, issuer, Some(not_after))) => {
+                                    let days = (not_after - Utc::now().naive_utc()).num_days();
+                                    let detail = format!(
+                                        "证书链与主机名校验通过；subject={subject} issuer={issuer} 到期={not_after}（剩余 {days} 天）"
+                                    );
+                                    if days < 0 {
+                                        ("unavailable", format!("{detail} —— 已过期"))
+                                    } else if days <= 30 {
+                                        ("warning", detail)
+                                    } else {
+                                        ("ok", detail)
+                                    }
+                                }
+                                Some((subject, issuer, None)) => (
+                                    "ok",
+                                    format!("证书链与主机名校验通过；subject={subject} issuer={issuer}（到期时间未读取）"),
+                                ),
+                                None => (
+                                    "ok",
+                                    "证书链与主机名校验通过（到期时间未读取：容器里没有 openssl？）"
+                                        .to_string(),
+                                ),
+                            }
+                        };
                         probe_row(
                             "api_tls",
                             "对外 TLS 证书",
                             "证书链 / 主机名 / 到期时间",
                             &url,
-                            if status == 200 { "ok" } else { "unavailable" },
+                            tone,
                             started.elapsed().as_millis() as i64,
-                            format!(
-                                "用系统信任链访问 {url} → {status}（证书链与主机名校验通过；到期时间请看入口证书）"
-                            ),
+                            detail,
                             checked_at_ms,
                         )
                     }
@@ -1349,6 +1384,51 @@ async fn probe_open_surface(open: &OpenConfig, checked_at_ms: i64) -> Vec<Value>
     rows
 }
 
+/// 读叶证书元数据：**不校验证书**的一次 TLS 握手，只取 subject / issuer / notAfter。
+///
+/// 信任判定完全交给上面那条 reqwest 校验连接（系统根 + `probe_ca_file`）；
+/// 这条连接只回答「入口证书什么时候到期」，不能拿它当「验过了」。
+fn read_leaf_certificate(base: &str) -> Option<(String, String, Option<chrono::NaiveDateTime>)> {
+    let url = reqwest::Url::parse(base).ok()?;
+    let host = url.host_str()?.to_string();
+    let port = url.port_or_known_default()?;
+    if !host
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | ':'))
+    {
+        return None;
+    }
+    let script = format!(
+        "openssl s_client -connect {host}:{port} -servername {host} </dev/null 2>/dev/null \
+         | openssl x509 -noout -subject -issuer -enddate"
+    );
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut subject = String::new();
+    let mut issuer = String::new();
+    let mut not_after = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("subject=") {
+            subject = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("issuer=") {
+            issuer = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("notAfter=")
+            && let Ok(parsed) =
+                chrono::NaiveDateTime::parse_from_str(value.trim(), "%b %e %H:%M:%S %Y GMT")
+        {
+            not_after = Some(parsed);
+        }
+    }
+    Some((subject, issuer, not_after))
+}
+
 /// 控制台只打这一个接口：探活结果 + OpenAPI（唯一真源）。
 async fn api_status(State(state): State<AppState>) -> Response {
     let config = state.config.current();
@@ -1367,6 +1447,9 @@ async fn api_status(State(state): State<AppState>) -> Response {
         "listen_addr": open.map(|open| open.listen_addr.clone()),
         "base_url": base_url,
         "credentials_enabled": state.credentials.is_some(),
+        "required_role": open
+            .and_then(|open| open.required_roles.first().cloned())
+            .unwrap_or_default(),
         "required_roles": open.map(|open| open.required_roles.clone()).unwrap_or_default(),
         "checked_at_ms": checked_at_ms,
         "interfaces": interfaces,

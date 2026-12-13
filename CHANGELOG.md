@@ -41,6 +41,11 @@
 - `[open].probe_ca_file`：对外 TLS 探活的额外信任锚（自签 / 私有 CA 的入口用），
   **只信这一把 CA**，不是“接受任意证书”。
 
+- `/api/api-status` 信封补 `required_role`（文档字段名；`required_roles` 仍保留）。
+- 对外 TLS 探活读叶证书到期时间（openssl，只读元数据）：≤30 天 → `warning`，
+  过期 → `unavailable`；信任判定仍只看系统根 + `probe_ca_file`。
+- 自检补「不存在的组件 → 404」一项：证明鉴权已过、路由也通。
+
 ### 兼容性
 
 - 外部如果直接用 `/api/components...` 拿包，需要迁到 `/open/v1/...`（管理面那三个接口保留给控制台）。
