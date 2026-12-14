@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## [0.3.0-alpha] - 2026-12-14
+
+### 新增（按 target 选地址 / 推荐地址）
+
+- 下载接口新增可选 `target` 参数（开放面 `/open/v1/components/{component}/downloads`
+  与管理面同路径）：
+  - target 是有限的“云 × 大区”目录：`txc-cn` / `txc-hk` / `ali-cn` / `ali-hk` /
+    `aws-cn` / `aws-hk`，不按城市拆；
+  - 指定 target 时只返回该 target 的镜像与它对应 storage 下的包，并额外返回
+    `recommended`（该 target 的 image + 全部 packages）；
+  - 目录内但当前 hub 未配置 → `404 target_not_configured`；未知 → `404 target_not_found`；
+  - OpenAPI 的 `target` 枚举由目录 + 当前配置动态生成，控制台接口文档直接展示可选集合。
+
+### 变更（预签名 URL 有效期服务端化）
+
+- 移除下载接口与稳定下载入口的 `expires` 查询参数；预签名 URL 固定由服务端签发 300s，
+  响应保留 `expires_in` / `expires_at` 表示实际过期时间。
+
 ## [0.2.0-alpha] - 2026-12-13
 
 ### 变更（公开面与管理面分离）
