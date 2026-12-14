@@ -3137,41 +3137,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "warp-hub-ctrl"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "bytes",
- "chrono",
- "clap",
- "env_logger",
- "futures-util",
- "hex",
- "hmac",
- "http-body-util",
- "log",
- "orion-sec",
- "orion-variate",
- "regex",
- "reqwest 0.13.5",
- "rustls",
- "semver",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.11.2",
- "sqlx",
- "tokio",
- "toml",
- "tower",
- "wist-auth",
- "wist-cred-peer",
- "wist-pki",
-]
-
-[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3490,6 +3455,41 @@ dependencies = [
  "wist-auth",
  "wist-pki",
  "x509-parser",
+]
+
+[[package]]
+name = "wist-hub-ctrl"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "clap",
+ "env_logger",
+ "futures-util",
+ "hex",
+ "hmac",
+ "http-body-util",
+ "log",
+ "orion-sec",
+ "orion-variate",
+ "regex",
+ "reqwest 0.13.5",
+ "rustls",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.2",
+ "sqlx",
+ "tokio",
+ "toml",
+ "tower",
+ "wist-auth",
+ "wist-cred-peer",
+ "wist-pki",
 ]
 
 [[package]]

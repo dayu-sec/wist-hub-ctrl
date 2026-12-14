@@ -135,7 +135,7 @@ impl Registry {
             log::warn!("registry {bare_host}: TLS verification disabled (internal-only)");
         }
         let mut builder = reqwest::Client::builder()
-            .user_agent(format!("warp-hub-ctrl/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("wist-hub-ctrl/{}", env!("CARGO_PKG_VERSION")))
             .danger_accept_invalid_certs(insecure)
             // 卡死的直接对策（2026-11-28 事故）：连接与读都设上限，不无限等。
             // 读上限放到 5 分钟：跨境拉 30 MB 层时 60s 会把「慢但没死」当成故障

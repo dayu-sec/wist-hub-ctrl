@@ -1,6 +1,6 @@
-# warp-hub-ctrl
+# wist-hub-ctrl
 
-`warp-hub` 套件的**控制面**：把 CI 产出的镜像从 ghcr 分发到一个或多个云 registry。
+`wist-hub` 套件的**控制面**：把 CI 产出的镜像从 ghcr 分发到一个或多个云 registry。
 
 > 需求与方案：[`docs/artifact-and-image-distribution.md`](docs/artifact-and-image-distribution.md)
 > （问题、目标、多云差异、账本、分期、实现现状）。
@@ -28,13 +28,13 @@
 | **「最新制品」**（`latest_only` + semver 排序，`-alpha` / `-beta` 照常分发） | ✅ |
 | **Release 包 → target.storage（腾讯 COS / 阿里 OSS）**（源上的 `releases`；HEAD 幂等） | ✅（OSS 待真机实测） |
 | ACR 实测 | ⬜ P1（设计稿 §4.7） |
-| web 控制台（`warp-hub-web`：总览矩阵 / 同步记录 / 详情 / 目标与源） | ✅ |
+| web 控制台（`wist-hub-web`：总览矩阵 / 同步记录 / 详情 / 目标与源） | ✅ |
 | AWS ECR / S3、华为 SWR、自建 Harbor | ⬜ P2 |
 | pull-through 缓存、cosign 验签、旧版本 GC | ⬜ P2 |
 
 ## 添加源（运行期）
 
-`warp-hub-web` 的「订阅的源 → 添加源」调用 `POST /api/sources`，把新源写到**覆盖层**：
+`wist-hub-web` 的「订阅的源 → 添加源」调用 `POST /api/sources`，把新源写到**覆盖层**：
 
 ```text
 <配置名>.d/<component>.toml     # 0600；与主配置同级
@@ -43,8 +43,8 @@
 例如：
 
 ```text
-warp-hub/conf/sync-hub.toml
-warp-hub/conf/sync-hub.d/warp-parse.toml
+wist-hub/conf/sync-hub.toml
+wist-hub/conf/sync-hub.d/warp-parse.toml
 ```
 
 - 不直接改写主配置（主文件可能由部署工具管理、含 `${SEC_…}` 引用）；
@@ -81,7 +81,7 @@ ctrl 自动推导：
 
 ## 接口自检
 
-`GET /api/meta` 由 ctrl 自述**管理面**接口清单，`warp-hub-web` 的「接口自检」页直接渲染，
+`GET /api/meta` 由 ctrl 自述**管理面**接口清单，`wist-hub-web` 的「接口自检」页直接渲染，
 不在前端维护第二份；开放面是另一份契约，自述在 `GET /open/v1/meta`（同一个人看得到，
 但**不是同一张表**：管理接口不会出现在开放面的清单里）。
 
@@ -148,35 +148,35 @@ GET /api/storages
 ## 快速开始
 
 ```bash
-cp warp-hub-ctrl.example.toml warp-hub-ctrl.toml   # 填 ${...} 对应的环境变量
-export WARP_HUB_DB_URL='postgres://hub:hub@127.0.0.1:5432/warp_hub'
-export WARP_HUB_ADMIN_TOKEN='change-me'
+cp wist-hub-ctrl.example.toml wist-hub-ctrl.toml   # 填 ${...} 对应的环境变量
+export WIST_HUB_DB_URL='postgres://hub:hub@127.0.0.1:5432/wist_hub'
+export WIST_HUB_ADMIN_TOKEN='change-me'
 export TCR_USERNAME=... TCR_PASSWORD=...
 
 # 只算不搬：每个目标差多少层、tag 现在指哪儿
-warp-hub-ctrl plan  --component wist-field-api --tag v0.8.0-alpha
+wist-hub-ctrl plan  --component wist-field-api --tag v0.8.0-alpha
 
 # 执行分发（先 blob → 子 manifest → 最后 tag）
-warp-hub-ctrl sync  --component wist-field-api --tag v0.8.0-alpha
+wist-hub-ctrl sync  --component wist-field-api --tag v0.8.0-alpha
 
 # 只推一个云
-warp-hub-ctrl sync  --component wist-field-api --tag v0.8.0-alpha --target txc-cn
+wist-hub-ctrl sync  --component wist-field-api --tag v0.8.0-alpha --target txc-cn
 
 # 最近记录
-warp-hub-ctrl status --limit 20
+wist-hub-ctrl status --limit 20
 
 # 把一个 tag 的 GitHub Release 资产同步到 target 存储（默认全部 target 存储）
-warp-hub-ctrl package --component wist-field-api --tag v0.8.0-alpha
+wist-hub-ctrl package --component wist-field-api --tag v0.8.0-alpha
 
 # 只推一个存储（可重复）
-warp-hub-ctrl package --component wist-field-api --tag v0.8.0-alpha --storage tx-cos
+wist-hub-ctrl package --component wist-field-api --tag v0.8.0-alpha --storage tx-cos
 
 # 跑一轮轮询（发现新 tag 并触发分发；给 systemd timer / 手工验证）
-warp-hub-ctrl poll
+wist-hub-ctrl poll
 
-# 管理面（`/healthz` 给编排，`/api/*` 给 warp-hub-web）
+# 管理面（`/healthz` 给编排，`/api/*` 给 wist-hub-web）
 # `[poller] enabled = true` 时同时跑后台轮询
-warp-hub-ctrl serve
+wist-hub-ctrl serve
 ```
 
 ## 配置口径（三条）
@@ -190,16 +190,16 @@ warp-hub-ctrl serve
 
 配置里写 `${SEC_XXX}`；加载顺序：
 
-1. `WARP_HUB_SEC_FILE` 指向的 YAML；没配时走 orion 的默认落点 `~/.galaxy/sec_value.yml`；
+1. `WIST_HUB_SEC_FILE` 指向的 YAML；没配时走 orion 的默认落点 `~/.galaxy/sec_value.yml`；
 2. 进程环境变量**覆盖**文件里的同名键；
 3. 展开后仍含 `${...}` → 启动失败并列出变量名（fail-closed）。
 
 密钥文件的键会被规范化成 `SEC_` 前缀 + 全大写，所以下面两种写法等价：
 
 ```yaml
-# /etc/warp-hub/sec-value.yml（0600）
-SEC_WARP_HUB_DB_URL: postgres://warp_hub:...@pg:5432/warp_hub
-SEC_WARP_HUB_ADMIN_TOKEN: change-me
+# /etc/wist-hub/sec-value.yml（0600）
+SEC_WIST_HUB_DB_URL: postgres://wist_hub:...@pg:5432/wist_hub
+SEC_WIST_HUB_ADMIN_TOKEN: change-me
 SEC_TCR_USERNAME: "100000000001"
 SEC_TCR_PASSWORD: "..."
 SEC_GITHUB_TOKEN: "ghp_..."      # 私有镜源 read:packages + Release contents:read
@@ -212,13 +212,13 @@ SEC_ALI_OSS_ACCESS_KEY_SECRET: "..."
 
 ```yaml
 # 也可以写成小写/不带前缀
-warp_hub_admin_token: change-me
+wist_hub_admin_token: change-me
 tcr_username: "100000000001"
 tcr_password: "..."
 ```
 
-> 不要把这些值写进 `warp-hub-ctrl.toml`、`.env.example` 或任何入库文件；
-> 栈里由 `gops` 把 `sec-value.yml` 挂到 `/etc/warp-hub/`（镜像里已设 `WARP_HUB_SEC_FILE`）。
+> 不要把这些值写进 `wist-hub-ctrl.toml`、`.env.example` 或任何入库文件；
+> 栈里由 `gops` 把 `sec-value.yml` 挂到 `/etc/wist-hub/`（镜像里已设 `WIST_HUB_SEC_FILE`）。
 
 ## 可靠性（为什么不会"卡 28 分钟"）
 
@@ -237,7 +237,7 @@ cargo test --no-default-features   # 内存账本（不依赖 PG）
 
 ## 管理面鉴权（`wist-cred`）
 
-`warp-hub-ctrl` 是 wist-cred 的**验证方（X）**：cred 签发 token 并通过 mTLS 推送摘要，
+`wist-hub-ctrl` 是 wist-cred 的**验证方（X）**：cred 签发 token 并通过 mTLS 推送摘要，
 ctrl 只存 sha256，两个面都按摘要验 token。机制与 `wist-center` / `wist-field-api` 一致。
 
 **零信任**：网络位置不产生任何权限——绑定内网 IP / 防火墙白名单只是纵深防御，
@@ -270,7 +270,7 @@ allow_admin = true
 # probe_ca_file = "/certs/public/web-ca.crt.pem"
 ```
 
-在 warp-hub 主机、栈根目录跑接入命令（地址由 cred 侧登记，不接受命令行参数）：
+在 wist-hub 主机、栈根目录跑接入命令（地址由 cred 侧登记，不接受命令行参数）：
 
 ```bash
 curl -fsSLk 'https://cred.example.com:4444/enroll/wot_…/join.sh' \
@@ -278,7 +278,7 @@ curl -fsSLk 'https://cred.example.com:4444/enroll/wot_…/join.sh' \
 ```
 
 - cred 侧登记的本服务名（`audience`）必须与 `cred.toml` 的 `[verify].audience` 一致；
-  收数地址是 `https://<warp-hub 主机>:3103/api/v1/internal/credentials`。
+  收数地址是 `https://<wist-hub 主机>:3103/api/v1/internal/credentials`。
 - 启动期就把 TLS 建好：证书缺失 / 链不对**拒绝启动**，不留“只认凭据但 listener 起不来”的半启用状态。
 - 摘要表只落 sha256，不进 PG；撤销后重启不会复活。
 - `[server] token` 降级为 **break-glass**：只在**管理面**可用（命中打 `warn`），开放面不接受。
@@ -304,9 +304,9 @@ curl -fsSLk 'https://cred.example.com:4444/enroll/wot_…/join.sh' \
 
 ## 后续
 
-- `warp-hub-web`：只读控制台（目标状态、逐层进度、失败原因）。
-- `warp-hub-stack`：`gops` 栈（ctrl + PG + web + 反代）已建立（0.1.0），
-  见 `../warp-hub-stack/README.md`；镜像由各仓 CI 推送，栈只发部署包。
+- `wist-hub-web`：只读控制台（目标状态、逐层进度、失败原因）。
+- `wist-hub-stack`：`gops` 栈（ctrl + PG + web + 反代）已建立（0.1.0），
+  见 `../wist-hub-stack/README.md`；镜像由各仓 CI 推送，栈只发部署包。
 - P1：ACR 实测、站点下载面、按目标重试。
 
 ## 轮询（默认触发方式）
@@ -356,7 +356,7 @@ password = "${SEC_TCR_PASSWORD}"
 kind = "cos"
 region = "ap-guangzhou"
 bucket = "wist-1347593047"
-prefix = "warp-hub"
+prefix = "wist-hub"
 secret_id = "${SEC_TX_COS_SECRET_ID}"
 secret_key = "${SEC_TX_COS_SECRET_KEY}"
 
@@ -371,14 +371,14 @@ secret_key = "${SEC_TX_COS_SECRET_KEY}"
 # [targets.storage]
 # kind = "oss"
 # region = "cn-hangzhou"
-# bucket = "warp-hub-artifacts"
-# prefix = "warp-hub"
+# bucket = "wist-hub-artifacts"
+# prefix = "wist-hub"
 # secret_id = "${SEC_ALI_OSS_ACCESS_KEY_ID}"
 # secret_key = "${SEC_ALI_OSS_ACCESS_KEY_SECRET}"
 ```
 
 对象 key = `<prefix>/<component>/<version>/<file>`；幂等靠目标端 `HEAD` + 大小一致，上传是流式。
-轮询时源上 `releases = true` 就会自动跑；手工跑用 `warp-hub-ctrl package --component … --tag …`。
+轮询时源上 `releases = true` 就会自动跑；手工跑用 `wist-hub-ctrl package --component … --tag …`。
 顶层 `[[storage]]` 仍兼容（全局存储），但推荐把存储挂在 target 下。
 
 > tag 匹配：精确 tag 优先；镜像 tag 与 Release tag 只差一个 `v` 前缀时自动回退

@@ -1,6 +1,6 @@
 //! 运行期配置：内存快照 + 覆盖层持久化。
 //!
-//! 为什么要可写：`warp-hub-web` 的「添加源」不能只改内存 —— 进程重启就丢了。
+//! 为什么要可写：`wist-hub-web` 的「添加源」不能只改内存 —— 进程重启就丢了。
 //! 但直接改写主配置也不合适（主文件可能由部署工具管理、含 `${SEC_…}` 引用）。
 //!
 //! 所以写 **`<配置名>.d/<component>.toml`** 覆盖层（主配置同级目录）：
@@ -219,7 +219,7 @@ namespace = "cloud"
     #[test]
     fn a_new_source_is_visible_immediately_and_reloaded_from_the_overlay() {
         let dir = std::env::temp_dir().join(format!(
-            "warp-hub-store-{}-{}",
+            "wist-hub-store-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -227,7 +227,7 @@ namespace = "cloud"
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).expect("dir");
-        let config_path = dir.join("warp-hub-ctrl.toml");
+        let config_path = dir.join("wist-hub-ctrl.toml");
         std::fs::write(
             &config_path,
             r#"

@@ -112,7 +112,7 @@ async fn livez() -> Json<serde_json::Value> {
 /// 开放面的 listener / 路由探活项（匿名）：证明 listener、路由前缀、TLS 可达。
 async fn open_version() -> Json<serde_json::Value> {
     Json(json!({
-        "service": "warp-hub",
+        "service": "wist-hub",
         "surface": "open",
         "version": env!("CARGO_PKG_VERSION"),
     }))
@@ -241,9 +241,9 @@ async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
 async fn metrics(State(state): State<AppState>) -> Response {
     let config = state.config.current();
     let body = format!(
-        "# TYPE warp_hub_up gauge\nwarp_hub_up 1\n\
-         # TYPE warp_hub_targets gauge\nwarp_hub_targets {}\n\
-         # TYPE warp_hub_poller_enabled gauge\nwarp_hub_poller_enabled {}\n",
+        "# TYPE wist_hub_up gauge\nwist_hub_up 1\n\
+         # TYPE wist_hub_targets gauge\nwist_hub_targets {}\n\
+         # TYPE wist_hub_poller_enabled gauge\nwist_hub_poller_enabled {}\n",
         config.targets.len(),
         u8::from(config.poller.enabled)
     );
@@ -1701,7 +1701,7 @@ async fn api_self_check(
         "not_found",
         "不存在的组件（鉴权已过）",
         &base,
-        "/open/v1/components/__warp_hub_self_check__/downloads",
+        "/open/v1/components/__wist_hub_self_check__/downloads",
         Some(&token),
         404,
     )
@@ -1949,7 +1949,7 @@ namespace = "cloud"
         let (status, body) = get(&app, "/healthz", Some("wcr-admin")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["credentials"]["enabled"], true);
-        assert_eq!(body["credentials"]["audience"], "warp-hub");
+        assert_eq!(body["credentials"]["audience"], "wist-hub");
         assert_eq!(body["credentials"]["registered"], 1);
 
         // 存活探针：匿名可访问，且不泄露任何计数。

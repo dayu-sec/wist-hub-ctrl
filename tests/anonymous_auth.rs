@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use serde_json::json;
 
-use warp_hub_ctrl::oci::Registry;
+use wist_hub_ctrl::oci::Registry;
 
 #[derive(Clone, Default)]
 struct Counters(Arc<Mutex<u32>>);

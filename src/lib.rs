@@ -1,4 +1,4 @@
-//! 制品与镜像分发控制面（`warp-hub-ctrl`）。
+//! 制品与镜像分发控制面（`wist-hub-ctrl`）。
 //!
 //! 设计稿：`wist-design/doc/design/foundation/artifact-and-image-distribution.md`。
 //!

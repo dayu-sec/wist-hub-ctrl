@@ -1,4 +1,4 @@
-//! `warp-hub-ctrl` 命令行入口：`plan` / `sync` / `status` / `poll` / `serve`。
+//! `wist-hub-ctrl` 命令行入口：`plan` / `sync` / `status` / `poll` / `serve`。
 //!
 //! 发版主路径是 `sync`（P0 只依赖 CLI）；`serve` 提供 `/healthz` 与管理面，
 //! 并在 `[poller] enabled = true` 时后台轮询源 registry 的新 tag。
@@ -8,15 +8,15 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
-use warp_hub_ctrl::config::Config;
-use warp_hub_ctrl::config_store::ConfigStore;
-use warp_hub_ctrl::ledger::{Ledger, MemoryLedger};
-use warp_hub_ctrl::sync::{self, SyncRequest};
+use wist_hub_ctrl::config::Config;
+use wist_hub_ctrl::config_store::ConfigStore;
+use wist_hub_ctrl::ledger::{Ledger, MemoryLedger};
+use wist_hub_ctrl::sync::{self, SyncRequest};
 
 #[derive(Parser, Debug)]
-#[command(name = "warp-hub-ctrl", version, about = "制品与镜像分发控制面")]
+#[command(name = "wist-hub-ctrl", version, about = "制品与镜像分发控制面")]
 struct Cli {
-    /// 配置文件路径（也接受 `WARP_HUB_CONFIG`）。
+    /// 配置文件路径（也接受 `WIST_HUB_CONFIG`）。
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
@@ -78,8 +78,8 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let path = cli
         .config
-        .or_else(|| std::env::var_os("WARP_HUB_CONFIG").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("warp-hub-ctrl.toml"));
+        .or_else(|| std::env::var_os("WIST_HUB_CONFIG").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("wist-hub-ctrl.toml"));
     let config = Config::load(&path)?;
     let ledger = build_ledger(&config).await?;
     let store = Arc::new(ConfigStore::new(path, config));
@@ -142,7 +142,7 @@ async fn main() -> anyhow::Result<()> {
                 .source(&component)
                 .ok_or_else(|| anyhow::anyhow!("component {component} is not in [[sources]]"))?;
             let only = (!storage.is_empty()).then_some(storage);
-            let report = warp_hub_ctrl::packages::sync_tag(
+            let report = wist_hub_ctrl::packages::sync_tag(
                 config.as_ref(),
                 ledger.as_ref(),
                 source,
@@ -157,7 +157,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Poll => {
             let config = store.current();
-            let report = warp_hub_ctrl::poller::run_round(config.as_ref(), ledger.as_ref()).await?;
+            let report = wist_hub_ctrl::poller::run_round(config.as_ref(), ledger.as_ref()).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Serve => serve(store, ledger).await?,
@@ -192,8 +192,8 @@ async fn serve(store: Arc<ConfigStore>, ledger: Arc<dyn Ledger>) -> anyhow::Resu
     // 凭据服务在启动期装配（材料缺失 / 链不对直接拒启），收数 listener 随进程跑。
     let credentials = match config.credentials.as_ref() {
         Some(credentials_config) => {
-            let runtime = Arc::new(warp_hub_ctrl::credentials::build(credentials_config)?);
-            warp_hub_ctrl::credentials::spawn_listener(runtime.clone());
+            let runtime = Arc::new(wist_hub_ctrl::credentials::build(credentials_config)?);
+            wist_hub_ctrl::credentials::spawn_listener(runtime.clone());
             Some(runtime)
         }
         None => None,
@@ -235,22 +235,22 @@ async fn serve(store: Arc<ConfigStore>, ledger: Arc<dyn Ledger>) -> anyhow::Resu
         log::warn!("management API on {listen_addr}: make sure it is VPN/internal only");
     }
     if config.poller.enabled {
-        tokio::spawn(warp_hub_ctrl::poller::serve(store.clone(), ledger.clone()));
+        tokio::spawn(wist_hub_ctrl::poller::serve(store.clone(), ledger.clone()));
     }
     let open_listen = credentials
         .as_ref()
         .and_then(|_| config.open.as_ref())
         .map(|open| open.listen_addr.clone());
-    let state = warp_hub_ctrl::http::AppState {
+    let state = wist_hub_ctrl::http::AppState {
         config: store,
         ledger,
         credentials,
     };
 
-    let admin_app = warp_hub_ctrl::http::admin_router(state.clone());
+    let admin_app = wist_hub_ctrl::http::admin_router(state.clone());
     let admin_listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     log::info!(
-        "warp-hub-ctrl {} management API on {listen_addr}",
+        "wist-hub-ctrl {} management API on {listen_addr}",
         env!("CARGO_PKG_VERSION")
     );
     let mut handles = vec![tokio::spawn(async move {
@@ -258,7 +258,7 @@ async fn serve(store: Arc<ConfigStore>, ledger: Arc<dyn Ledger>) -> anyhow::Resu
     })];
 
     if let Some(open_listen) = open_listen {
-        let open_app = warp_hub_ctrl::http::open_router(state);
+        let open_app = wist_hub_ctrl::http::open_router(state);
         let open_listener = tokio::net::TcpListener::bind(&open_listen).await?;
         log::info!("open API on {open_listen}");
         handles.push(tokio::spawn(async move {
@@ -286,7 +286,7 @@ async fn build_ledger(config: &Config) -> anyhow::Result<Arc<dyn Ledger>> {
 
 #[cfg(feature = "pg")]
 async fn build_pg_ledger(url: &str) -> anyhow::Result<Arc<dyn Ledger>> {
-    use warp_hub_ctrl::ledger::PgLedger;
+    use wist_hub_ctrl::ledger::PgLedger;
     let ledger = PgLedger::connect(url).await?;
     ledger.migrate().await?;
     log::info!("ledger: postgres");

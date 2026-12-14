@@ -590,7 +590,7 @@ async fn upload_with_retry(
 
 async fn backoff(attempt: usize) {
     // 退避基数可用环境变量压短（测试里设 1ms；生产别设）。
-    let base: u64 = std::env::var("WARP_HUB_RETRY_BASE_MS")
+    let base: u64 = std::env::var("WIST_HUB_RETRY_BASE_MS")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(1_000);

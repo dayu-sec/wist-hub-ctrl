@@ -1,7 +1,7 @@
-# 制品与镜像分发（`warp-hub` 套件）：需求与方案
+# 制品与镜像分发（`wist-hub` 套件）：需求与方案
 
-> 状态：**需求 + 方案**（2026-11-28 起）。**本文随 `warp-hub-ctrl` 仓走**，不再放在 `wist-design`。
-> 实现：`warp-hub-ctrl` v0.1.0（P0 已跑通真实分发，见 §17）；P1 定时轮询（§4.6）、
+> 状态：**需求 + 方案**（2026-11-28 起）。**本文随 `wist-hub-ctrl` 仓走**，不再放在 `wist-design`。
+> 实现：`wist-hub-ctrl` v0.1.0（P0 已跑通真实分发，见 §17）；P1 定时轮询（§4.6）、
 > 腾讯 COS / 阿里 OSS 包同步已实现（待真机验证）。
 >
 > 触发事件：2026-11-28 发版，`wist-field-api:v0.8.0-alpha` 的 CI→TCR 推送两次卡死
@@ -179,7 +179,7 @@ password = "${SEC_TCR_PASSWORD}"
 kind = "cos"
 region = "ap-guangzhou"
 bucket = "wist-1347593047"
-prefix = "warp-hub"          # 对象 key = <prefix>/<component>/<version>/<file>
+prefix = "wist-hub"          # 对象 key = <prefix>/<component>/<version>/<file>
 secret_id = "${SEC_TX_COS_SECRET_ID}"
 secret_key = "${SEC_TX_COS_SECRET_KEY}"
 
@@ -249,11 +249,11 @@ hub_object (component, version, storage, key, size, sha256, state, updated_at)
 
 ```text
 # CLI（发版主路径）
-warp-hub-ctrl plan    --component wist-field-api --tag v0.8.0-alpha
-warp-hub-ctrl sync    --component wist-field-api --tag v0.8.0-alpha [--target tcr] [--force]
-warp-hub-ctrl status  --limit 20
-warp-hub-ctrl package --component wist-field-api --tag v0.8.0-alpha [--storage tx-cos]
-warp-hub-ctrl poll
+wist-hub-ctrl plan    --component wist-field-api --tag v0.8.0-alpha
+wist-hub-ctrl sync    --component wist-field-api --tag v0.8.0-alpha [--target tcr] [--force]
+wist-hub-ctrl status  --limit 20
+wist-hub-ctrl package --component wist-field-api --tag v0.8.0-alpha [--storage tx-cos]
+wist-hub-ctrl poll
 
 # HTTP：管理面（控制台专用，admin 角色）
 GET  /livez                     # 匿名，仅 {"status":"ok"}（编排探活）
@@ -337,7 +337,7 @@ GET  /open/v1/download/{component}/{version}/{file}?storage=   # 302 现签 URL
   `required_roles`）；顶层 `[[storage]]` 只作为全局/兼容写法保留。
   `[poller]` 字段：`enabled` / `interval_secs` / `tag_regex` / `latest_only` / `max_per_round` /
   `targets` / `stale_running_secs`（见 §4.6）。
-- 密钥走 `${SEC_…}`（`WARP_HUB_SEC_FILE`），与其它服务同一套。
+- 密钥走 `${SEC_…}`（`WIST_HUB_SEC_FILE`），与其它服务同一套。
 
 ### 11.1 运行主机：**香港（HK）**（已落地）
 
@@ -349,7 +349,7 @@ GitHub 托管 runner 不满足前者与后者同时成立——那正是 2026-11
 | 项 | 要求 |
 |---|---|
 | 出网 | `api.github.com`、`github.com`（Release assets）、`ghcr.io`，以及每个目标云 registry；**只出不进**（不开放公网入站） |
-| 管理面 | 只在内网 / VPN 内暴露；或干脆只跑 CLI（P0 允许 `warp-hub-ctrl` 仅本地命令行） |
+| 管理面 | 只在内网 / VPN 内暴露；或干脆只跑 CLI（P0 允许 `wist-hub-ctrl` 仅本地命令行） |
 | 凭据 | GitHub token（读 packages + releases）、TCR / ACR 的 **push** 凭据（P2 再补 SWR / ECR）；包落地另需对象存储凭据（OSS / COS）；只从密钥文件读 |
 | 磁盘 | 账本在 PG（同主机或内网）；本地只放日志与临时文件；P0 不在本地落整镜像（流式转发） |
 | 时钟 | NTP 必须开：TLS 验证与云端临时 token 都靠时钟 |
@@ -367,17 +367,17 @@ GitHub 托管 runner 不满足前者与后者同时成立——那正是 2026-11
 
 | 仓 | 职责 | 不做什么 |
 |---|---|---|
-| **`warp-hub-ctrl`** | 同步引擎 + CLI + 管理 API + PG 账本 + `/metrics` | 不构建镜像、不做 UI |
-| **`warp-hub-web`** | 只读控制台：目标状态、每次 sync 的逐层进度、失败原因（重试在 ctrl 侧触发） | 不直连 registry、不持任何云端凭据（只跟 ctrl 说话） |
-| **`warp-hub-stack`** | 部署：`gops` 栈（ctrl + PG + web + 反向代理），镜像 tag 与密钥落点 | 不包含业务逻辑 |
+| **`wist-hub-ctrl`** | 同步引擎 + CLI + 管理 API + PG 账本 + `/metrics` | 不构建镜像、不做 UI |
+| **`wist-hub-web`** | 只读控制台：目标状态、每次 sync 的逐层进度、失败原因（重试在 ctrl 侧触发） | 不直连 registry、不持任何云端凭据（只跟 ctrl 说话） |
+| **`wist-hub-stack`** | 部署：`gops` 栈（ctrl + PG + web + 反向代理），镜像 tag 与密钥落点 | 不包含业务逻辑 |
 
 各自的技术口径：
 
-- `warp-hub-ctrl`：Rust 单二进制（`clap` CLI + `axum` 管理面），`sqlx` 走运行时绑定；
+- `wist-hub-ctrl`：Rust 单二进制（`clap` CLI + `axum` 管理面），`sqlx` 走运行时绑定；
   复用 `wist-artifact`（digest / 命名 / 来源读取）；**不依赖 docker daemon**。
-- `warp-hub-web`：React + Vite（与 `wist-field-web` 同一套外壳 / 主题）；P1 用 ctrl 的 `[server] token` 做管理面鉴权，
+- `wist-hub-web`：React + Vite（与 `wist-field-web` 同一套外壳 / 主题）；P1 用 ctrl 的 `[server] token` 做管理面鉴权，
   后续可换成 `wist-cred` 签发的令牌（入口与 401 广播不变）。
-- `warp-hub-stack`：由 `gops` 生成与维护，`sys/setting/vars.yml` 里维护三个镜像 tag。
+- `wist-hub-stack`：由 `gops` 生成与维护，`sys/setting/vars.yml` 里维护三个镜像 tag。
 
 ## 13. 分期
 
@@ -399,7 +399,7 @@ GitHub 托管 runner 不满足前者与后者同时成立——那正是 2026-11
 
 | # | 问题 | 决定 |
 |---|---|---|
-| 1 | 仓名 | **`warp-hub-ctrl` / `warp-hub-web` / `warp-hub-stack`**（2026-11-28 定） |
+| 1 | 仓名 | **`wist-hub-ctrl` / `wist-hub-web` / `wist-hub-stack`**（2026-11-28 定） |
 | 2 | 部署位置 | **香港主机**（见 §11.1） |
 | 3 | 账本用 PG 还是 jsonl | **PostgreSQL 单库**（测试用内存实现） |
 | 4 | 是否需要「分发前验签」 | P2；P0 只校验 digest 与 Release checksums |
@@ -413,7 +413,7 @@ GitHub 托管 runner 不满足前者与后者同时成立——那正是 2026-11
 
 ## 16. 验收（P0）
 
-- [ ] `warp-hub-ctrl sync --component wist-field-api --tag v0.8.0-alpha --target tcr` 成功，
+- [ ] `wist-hub-ctrl sync --component wist-field-api --tag v0.8.0-alpha --target tcr` 成功，
       `GET /api/syncs` 显示 `ok`，`target_digest == source_digest`；
 - [ ] 同步到一半 `kill -9`，重跑后已完成层零重传，最终仍 `ok`；
 - [ ] 把目标凭据改错 → 只有该目标 `failed(auth)`，其它目标 `ok`，错误里不带凭据明文；
@@ -424,23 +424,23 @@ GitHub 托管 runner 不满足前者与后者同时成立——那正是 2026-11
 
 ## 17. 实现现状（2026-11-29）
 
-P0 已实现并**跑通真实分发**（`warp-hub-ctrl` v0.1.0，`main`）：
+P0 已实现并**跑通真实分发**（`wist-hub-ctrl` v0.1.0，`main`）：
 
 | 项 | 事实 |
 |---|---|
 | 真实分发 | 在 HK 主机（`hk-dev-wist-gateway-01`）把 `wist-field-api:v0.8.0-alpha` 推到 TCR：TCR 已有 13/15 层（CI 卡死前推上去的），本次补 2 层（58.7 MB），几十秒完成；`target_digest == source_digest`，本机 `docker pull` 复核一致 |
 | 认证 | ghcr 与 TCR（Harbor）都要 **Bearer token 交换**（`WWW-Authenticate: Bearer realm=…,service=…`）；直接发 Basic 永远 401。客户端按 `scope=repository:<repo>:<actions>` 换 token 并缓存（TTL = `expires_in`-30s，上限 10 分钟），401 时清缓存重试一次 |
 | 超时 | 连接 10s / 读 **300s**。60s 会把「跨境拉 30 MB 但仍在进展」误杀成故障（实测每次掐在 60s、重试 4 次全白跑） |
-| 部署形态 | HK 主机 `/root/warp-hub`（release 二进制 + `.warp/sec-value.yml`，0600）；账本仍是内存，PG 待接 |
+| 部署形态 | HK 主机 `/root/wist-hub`（release 二进制 + `.warp/sec-value.yml`，0600）；账本仍是内存，PG 待接 |
 | 位置验证 | 同一镜像在 Mac（国内）跑不动、在 HK 几十秒 —— 反向印证 §11.1 的部署位置决策 |
 | 触发（2026-11-29） | `[poller]` 轮询已实现：默认 60s 一次 `tags/list`，账本去重、失败不自动重试、每轮有预算；`latest_only` 默认开（semver 排序，`-alpha` / `-beta` 照常分发）；`poll` 子命令可跑单轮。webhook 未做（理由见 §4.6） |
 | 包（2026-11-29） | `package` 子命令 + 轮询钩子：`[github]` 读 Release 资产 → 对象存储；目标端 `HEAD` + 大小幂等、流式上传、`hub_object` 审计。已用假 GitHub / 假 COS 做端到端测试；**HK 真机与真实桶仍待验证**（需要 `SEC_TX_COS_SECRET_ID/KEY`） |
 | OSS（2026-12-01） | `kind = oss`：阿里云 V4 签名（`OSS4-HMAC-SHA256`），Canonical URI 带 bucket；与 COS 共用 key 布局与 `hub_object` 审计。假 OSS 端到端测试 + 官方规范化请求哈希回归；**真实桶待验证**（需要 `SEC_ALI_OSS_ACCESS_KEY_ID/SECRET`） |
-| Web（2026-12-01） | `warp-hub-web`：React + Vite 只读控制台（与 `wist-field-web` 同一套外壳与主题）。页面：总览（组件 × 云矩阵）、同步记录、同步详情（逐目标 / 逐层进度）、目标与源。数据只来自管理面；新增 `GET /api/syncs/{id}`（run + targets + blobs），账本同步补读方法。令牌为 `[server] token`，`sessionStorage` 存储、`401` 回入口 |
+| Web（2026-12-01） | `wist-hub-web`：React + Vite 只读控制台（与 `wist-field-web` 同一套外壳与主题）。页面：总览（组件 × 云矩阵）、同步记录、同步详情（逐目标 / 逐层进度）、目标与源。数据只来自管理面；新增 `GET /api/syncs/{id}`（run + targets + blobs），账本同步补读方法。令牌为 `[server] token`，`sessionStorage` 存储、`401` 回入口 |
 | 源管理（2026-12-01） | 「订阅的源 → 添加源」调用 `POST /api/sources`：写主配置同级的 `<配置名>.d/<component>.toml`（0600）覆盖层 + 热更新内存快照；轮询每轮取快照，新源下一轮参与。重复 409、字段 / storage 校验 400、未鉴权 401；写盘失败回滚（内存不变） |
 | 下载面（2026-12-01） | `GET /api/components`、`GET /api/components/{component}/downloads`、`GET /api/downloads/{component}/{version}/{file}`。镜像引用（源 + 各目标，状态/digest 来自最近 run）+ `hub_object` 里的包；COS v5 / OSS V4 预签名 GET，默认 300s；稳定链接 302。**OSS 预签名真机未验证** |
 | 存储地址（2026-12-01） | `GET /api/storages`：`target/name/kind/region/bucket/prefix/endpoint/has_credentials`；包项带 `provider/region/endpoint/bucket/prefix` 与 `access_token`（短期预签名 URL）。**不下发 secret_id/secret_key** |
 | 存储归属 target（2026-12-03） | 对象存储从全局 `[[storage]]` 改为 target 子表 `[targets.storage]`——一朵云（target）配自己的对象存储（腾讯 = COS）。存储名自动取 target 名，`Source.storage` 写的也是 target 名。顶层 `[[storage]]` 保留为全局/兼容写法（`/api/storages` 里 `target = null`） |
 | 管理面凭据（2026-12-05） | 接入 `wist-cred`：`[credentials] file` 指向接入命令落的 `cred.toml`，cred 通过 mTLS 推送摘要（只存 sha256），管理面按 `Authorization: Bearer wcr_…` 验 token + 角色；`read` 角色 403，`[server] token` 降为 break-glass；`/healthz` 回报 `credentials.audience/registered` |
 | 接口自检（2026-12-01） | `GET /api/meta` 自述接口清单（方法 / 路径 / 说明 / 鉴权 / 探测方式 / 外部）。Web 定期在浏览器里探测：内部 30s、外部 5min；写接口与 `/api/downloads/...` 不自动探测；4xx 无数据类按可达处理 |
-| 已知缺口 | PG 账本未接（栈已包含 PG，现场接上即可）；HK 上的代码是 tar 拷贝（无 `.git`）；`warp-hub-stack` 0.1.0 已建立（ctrl + PG + web + 反代），镜像 tag 待首次 CI 发布；Release 包 → COS / OSS 已实现但**真机未验证**；ACR 实测未完成；AWS / SWR / Harbor 为 P2 |
+| 已知缺口 | PG 账本未接（栈已包含 PG，现场接上即可）；HK 上的代码是 tar 拷贝（无 `.git`）；`wist-hub-stack` 0.1.0 已建立（ctrl + PG + web + 反代），镜像 tag 待首次 CI 发布；Release 包 → COS / OSS 已实现但**真机未验证**；ACR 实测未完成；AWS / SWR / Harbor 为 P2 |

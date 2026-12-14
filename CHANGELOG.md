@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## [0.4.0-alpha] - 2026-12-14
+
+### 变更（套件更名为 wist-hub）
+
+- 仓库、二进制、镜像、配置路径、环境变量与文案统一由 `warp-hub` 改名为 `wist-hub`：
+  二进制 / 配置为 `wist-hub-ctrl` / `wist-hub-ctrl.toml`，环境变量为 `WIST_HUB_CONFIG` /
+  `WIST_HUB_SEC_FILE`，路径为 `/etc/wist-hub` 与 `/var/lib/wist-hub`，指标为 `wist_hub_*`，
+  自检占位组件为 `__wist_hub_self_check__`。
+- GitHub 仓库地址改为 `https://github.com/dayu-sec/wist-hub-ctrl`，示例配置改名为
+  `wist-hub-ctrl.example.toml`。
+- 凭据 audience 改为 `wist-hub`（需在 wist-cred 中登记同名认证系统）。
+
 ## [0.3.0-alpha] - 2026-12-14
 
 ### 新增（按 target 选地址 / 推荐地址）
@@ -112,7 +124,7 @@
 ### 新增（P1：接口清单）
 
 - `GET /api/meta`：自述接口清单（方法 / 路径 / 说明 / 是否鉴权 / 探测方式 / 是否外部），
-  供 `warp-hub-web` 的「接口自检」页渲染，避免文档与实现各写一份。
+  供 `wist-hub-web` 的「接口自检」页渲染，避免文档与实现各写一份。
 
 ### 新增（P1：组件下载地址）
 
@@ -144,7 +156,7 @@
 ### 新增（P1：管理面单次同步详情）
 
 - `GET /api/syncs/{id}`：返回 `run` + 每个 target 的快照（digest / 层 / 字节 / 错误）+ 逐层状态
-  （`hub_target` / `hub_blob`），供 `warp-hub-web` 详情页使用。
+  （`hub_target` / `hub_blob`），供 `wist-hub-web` 详情页使用。
 - 账本新增读方法 `run` / `targets` / `blobs`（内存与 PG 同步）；内存实现现在也保留 blob 的
   `size / state / attempts / updated_at`。
 
@@ -158,7 +170,7 @@
 
 ### 新增（P1：Release 包 → 腾讯 COS）
 
-- `warp-hub-ctrl package --component X --tag vY [--storage name]`：从 GitHub Release 拉资产，
+- `wist-hub-ctrl package --component X --tag vY [--storage name]`：从 GitHub Release 拉资产，
   流式传到 `[[storage]]`；P1 只实现 `kind = "cos"`。
 - 轮询钩子：源上 `releases = true` 时，镜像同步后自动跑同一个 tag 的包同步。
 - 幂等看目标端（COS `HEAD` + 大小一致就跳过）；账本新增 `hub_object`（migration 0002）。
@@ -184,7 +196,7 @@
 ### 新增（P0：镜像分发 + 账本 + CLI）
 
 从 2026-11-28 的发版事故（CI→TCR 推送卡死 28 分钟 ×2）抽出来的独立服务：CI 只产源，
-分发由 `warp-hub-ctrl` 做。
+分发由 `wist-hub-ctrl` 做。
 
 - **源**：ghcr 镜像 tag → digest；展开 OCI index（多平台 + attestation），
   子 manifest 与 blob 全搬。源仓必须在 `[[sources]]` allowlist 里。
@@ -200,7 +212,7 @@
   没配 PG 时退化为内存账本（只用于本地联调）。
 - **CLI**：`plan`（只算不搬）、`sync`、`status`；`serve` 提供 `/healthz`、`/metrics`、
   `/api/syncs`、`/api/targets`（管理面要求 `[server] token`）。
-- **密钥**走 `sec-value.yml`（`WARP_HUB_SEC_FILE`，缺省 `~/.galaxy/sec_value.yml`）：
+- **密钥**走 `sec-value.yml`（`WIST_HUB_SEC_FILE`，缺省 `~/.galaxy/sec_value.yml`）：
   与 `wist-evidence` / `wist-center` 同一套 `orion-sec` / `orion-variate` 口径 ——
   `${SEC_...}` 先查文件、环境变量覆盖，展开后仍含占位符就启动失败并点名；
   文件里的键会被规范成 `SEC_` 前缀 + 全大写（`tcr_password` 等价于 `SEC_TCR_PASSWORD`）。

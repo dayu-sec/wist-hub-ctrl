@@ -1,5 +1,5 @@
 # ===========================================================================
-# warp-hub-ctrl — 运行镜像（多架构）
+# wist-hub-ctrl — 运行镜像（多架构）
 #
 # 与 `wist-gateway` 同一套做法：**二进制由 release 流水线按平台原生编译**，
 # build context（本目录）按 `amd64/` `arm64/` 提供，镜像只负责打包，不在里面编译。
@@ -11,7 +11,7 @@ FROM ubuntu:24.04
 
 ARG TARGETARCH
 
-LABEL org.opencontainers.image.source="https://github.com/dayu-sec/warp-hub-ctrl"
+LABEL org.opencontainers.image.source="https://github.com/dayu-sec/wist-hub-ctrl"
 LABEL org.opencontainers.image.description="Artifact and image distribution: ghcr → multi-cloud registries"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 
@@ -23,12 +23,12 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 10001 -s /usr/sbin/nologin wist
 
-# 预编译二进制（build context 按架构提供：amd64/warp-hub-ctrl、arm64/warp-hub-ctrl）
-COPY ${TARGETARCH}/warp-hub-ctrl /usr/local/bin/warp-hub-ctrl
+# 预编译二进制（build context 按架构提供：amd64/wist-hub-ctrl、arm64/wist-hub-ctrl）
+COPY ${TARGETARCH}/wist-hub-ctrl /usr/local/bin/wist-hub-ctrl
 
-# 配置与密钥**不进镜像**：由 stack 挂载到 /etc/warp-hub。
-ENV WARP_HUB_CONFIG=/etc/warp-hub/warp-hub-ctrl.toml \
-    WARP_HUB_SEC_FILE=/etc/warp-hub/sec-value.yml
+# 配置与密钥**不进镜像**：由 stack 挂载到 /etc/wist-hub。
+ENV WIST_HUB_CONFIG=/etc/wist-hub/wist-hub-ctrl.toml \
+    WIST_HUB_SEC_FILE=/etc/wist-hub/sec-value.yml
 
 USER 10001:10001
 
@@ -36,5 +36,5 @@ USER 10001:10001
 EXPOSE 19300
 
 # 健康检查由编排（compose）按实际端口定义；镜像里只提供 /bin/busybox。
-ENTRYPOINT ["warp-hub-ctrl"]
+ENTRYPOINT ["wist-hub-ctrl"]
 CMD ["serve"]

@@ -19,12 +19,12 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use orion_variate::vars::EnvDict;
-use warp_hub_ctrl::config::Config;
-use warp_hub_ctrl::config_store::ConfigStore;
-use warp_hub_ctrl::ledger::{Ledger, MemoryLedger};
-use warp_hub_ctrl::oci::sha256_digest;
-use warp_hub_ctrl::poller;
-use warp_hub_ctrl::sync::{self, SyncRequest};
+use wist_hub_ctrl::config::Config;
+use wist_hub_ctrl::config_store::ConfigStore;
+use wist_hub_ctrl::ledger::{Ledger, MemoryLedger};
+use wist_hub_ctrl::oci::sha256_digest;
+use wist_hub_ctrl::poller;
+use wist_hub_ctrl::sync::{self, SyncRequest};
 
 // ── 假 registry ─────────────────────────────────────────────────────────────
 
@@ -447,7 +447,7 @@ fn request() -> SyncRequest {
 
 fn enable_fast_retry() {
     // 退避基数压到 1ms：测试不应该因为重试等 15 秒。
-    unsafe { std::env::set_var("WARP_HUB_RETRY_BASE_MS", "1") };
+    unsafe { std::env::set_var("WIST_HUB_RETRY_BASE_MS", "1") };
 }
 
 // ── 用例 ────────────────────────────────────────────────────────────────────
@@ -783,7 +783,7 @@ repository = "dayu-sec/demo"
         &EnvDict::new(),
     )
     .expect("config");
-    let app = warp_hub_ctrl::http::router(warp_hub_ctrl::http::AppState {
+    let app = wist_hub_ctrl::http::router(wist_hub_ctrl::http::AppState {
         config: Arc::new(ConfigStore::in_memory(config)),
         ledger: Arc::new(MemoryLedger::new()),
         credentials: None,
@@ -827,7 +827,7 @@ async fn run_detail_exposes_targets_and_blobs() {
         .expect("latest")
         .expect("run");
 
-    let app = warp_hub_ctrl::http::router(warp_hub_ctrl::http::AppState {
+    let app = wist_hub_ctrl::http::router(wist_hub_ctrl::http::AppState {
         config: Arc::new(ConfigStore::in_memory(config)),
         ledger: ledger.clone(),
         credentials: None,
@@ -898,7 +898,7 @@ namespace = "cloud"
         &EnvDict::new(),
     )
     .expect("config");
-    let app = warp_hub_ctrl::http::router(warp_hub_ctrl::http::AppState {
+    let app = wist_hub_ctrl::http::router(wist_hub_ctrl::http::AppState {
         config: Arc::new(ConfigStore::in_memory(config)),
         ledger: Arc::new(MemoryLedger::new()),
         credentials: None,
@@ -978,14 +978,14 @@ namespace = "cloud"
 kind = "cos"
 region = "ap-guangzhou"
 bucket = "wist-demo"
-prefix = "warp-hub"
+prefix = "wist-hub"
 secret_id = "AKIDtest"
 secret_key = "secret"
 "#,
         &EnvDict::new(),
     )
     .expect("config");
-    let app = warp_hub_ctrl::http::router(warp_hub_ctrl::http::AppState {
+    let app = wist_hub_ctrl::http::router(wist_hub_ctrl::http::AppState {
         config: Arc::new(ConfigStore::in_memory(config)),
         ledger: Arc::new(MemoryLedger::new()),
         credentials: None,
@@ -1033,7 +1033,7 @@ name = "tx-cos"
 kind = "cos"
 region = "ap-hongkong"
 bucket = "demo-bucket"
-prefix = "warp-hub"
+prefix = "wist-hub"
 secret_id = "AKIDtest"
 secret_key = "secret"
 
@@ -1052,18 +1052,18 @@ namespace = "cloud"
     .expect("config");
     let ledger = Arc::new(MemoryLedger::new());
     ledger
-        .object(warp_hub_ctrl::ledger::ObjectRecord {
+        .object(wist_hub_ctrl::ledger::ObjectRecord {
             component: "demo",
             version: "v1",
             storage: "tx-cos",
-            key: "warp-hub/demo/v1/agent.tar.gz",
+            key: "wist-hub/demo/v1/agent.tar.gz",
             size: 7,
             sha256: Some("abc123"),
             state: "ok",
         })
         .await
         .expect("object");
-    let app = warp_hub_ctrl::http::router(warp_hub_ctrl::http::AppState {
+    let app = wist_hub_ctrl::http::router(wist_hub_ctrl::http::AppState {
         config: Arc::new(ConfigStore::in_memory(config)),
         ledger: ledger.clone(),
         credentials: None,
@@ -1119,7 +1119,7 @@ namespace = "cloud"
         .expect("package url");
     assert!(
         url.starts_with(
-            "https://demo-bucket.cos.ap-hongkong.myqcloud.com/warp-hub/demo/v1/agent.tar.gz?"
+            "https://demo-bucket.cos.ap-hongkong.myqcloud.com/wist-hub/demo/v1/agent.tar.gz?"
         ),
         "{url}"
     );
@@ -1198,12 +1198,12 @@ namespace = "cloud"
         &EnvDict::new(),
     )
     .expect("config");
-    let state = warp_hub_ctrl::http::AppState {
+    let state = wist_hub_ctrl::http::AppState {
         config: Arc::new(ConfigStore::in_memory(source)),
         ledger: Arc::new(MemoryLedger::new()),
         credentials: None,
     };
-    let app = warp_hub_ctrl::http::router(state);
+    let app = wist_hub_ctrl::http::router(state);
 
     for (header, expected) in [
         (None, StatusCode::UNAUTHORIZED),

@@ -77,7 +77,7 @@ impl Cos {
             }
         };
         let http = reqwest::Client::builder()
-            .user_agent(format!("warp-hub-ctrl/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("wist-hub-ctrl/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(300))
             .build()?;
@@ -272,8 +272,8 @@ mod tests {
     #[test]
     fn object_path_encodes_each_segment() {
         assert_eq!(
-            object_path("warp-hub/demo/v1/a.tar.gz"),
-            "/warp-hub/demo/v1/a.tar.gz"
+            object_path("wist-hub/demo/v1/a.tar.gz"),
+            "/wist-hub/demo/v1/a.tar.gz"
         );
         assert_eq!(object_path("/x/a b+c.tar.gz"), "/x/a%20b%2Bc.tar.gz");
     }
@@ -288,7 +288,7 @@ mod tests {
             None,
         )
         .expect("cos");
-        let auth = cos.authorization_at("put", "/warp-hub/demo/v1/a.tar.gz", 1_700_000_000);
+        let auth = cos.authorization_at("put", "/wist-hub/demo/v1/a.tar.gz", 1_700_000_000);
         assert!(auth.starts_with("q-sign-algorithm=sha1&q-ak=AKIDtest&"));
         assert!(
             auth.contains("&q-sign-time=1700000000;1700003600&q-key-time=1700000000;1700003600")
@@ -313,11 +313,11 @@ mod tests {
             None,
         )
         .expect("cos");
-        let url = cos.presign_get_at("warp-hub/demo/v1/a.tar.gz", 120, 1_700_000_000);
+        let url = cos.presign_get_at("wist-hub/demo/v1/a.tar.gz", 120, 1_700_000_000);
         assert!(
             url.starts_with(
                 "https://github-1347593047.cos.ap-hongkong.myqcloud.com/\
-                 warp-hub/demo/v1/a.tar.gz?q-sign-algorithm=sha1&q-ak=AKIDtest\
+                 wist-hub/demo/v1/a.tar.gz?q-sign-algorithm=sha1&q-ak=AKIDtest\
                  &q-sign-time=1700000000;1700000120&q-key-time=1700000000;1700000120"
             ),
             "{url}"

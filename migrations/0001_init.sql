@@ -1,4 +1,4 @@
--- warp-hub-ctrl 账本（平台级，单库；不跟客户走）。
+-- wist-hub-ctrl 账本（平台级，单库；不跟客户走）。
 --
 -- 三张表对应设计稿 §6：run（一次分发）/ target（每个云一行）/ blob（逐层进度）。
 -- 状态是闭集字符串：pending / running / ok / failed / skipped。

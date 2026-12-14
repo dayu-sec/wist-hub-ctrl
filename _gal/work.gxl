@@ -3,8 +3,8 @@ extern mod rust,ver { path = "@{PATH}"; }
 mod envs  {
    env _common  : rust_env.init   {
     root      = ".";
-    prj_key   = "warp-hub-ctrl" ;
-    target_name = "warp-hub-ctrl";
+    prj_key   = "wist-hub-ctrl" ;
+    target_name = "wist-hub-ctrl";
 
   }
 

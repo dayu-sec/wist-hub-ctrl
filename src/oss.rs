@@ -91,7 +91,7 @@ impl Oss {
             }
         };
         let http = reqwest::Client::builder()
-            .user_agent(format!("warp-hub-ctrl/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("wist-hub-ctrl/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(300))
             .build()?;
@@ -417,8 +417,8 @@ mod tests {
     #[test]
     fn object_path_encodes_each_segment() {
         assert_eq!(
-            object_path("warp-hub/demo/v1/a.tar.gz"),
-            "/warp-hub/demo/v1/a.tar.gz"
+            object_path("wist-hub/demo/v1/a.tar.gz"),
+            "/wist-hub/demo/v1/a.tar.gz"
         );
         assert_eq!(object_path("/x/a b+c.tar.gz"), "/x/a%20b%2Bc.tar.gz");
     }
@@ -428,12 +428,12 @@ mod tests {
     fn canonical_resource_includes_the_bucket() {
         let oss = oss();
         assert_eq!(
-            oss.canonical_resource("warp-hub/demo/v1/a b+c.tar.gz"),
-            "/examplebucket/warp-hub/demo/v1/a%20b%2Bc.tar.gz"
+            oss.canonical_resource("wist-hub/demo/v1/a b+c.tar.gz"),
+            "/examplebucket/wist-hub/demo/v1/a%20b%2Bc.tar.gz"
         );
         assert_eq!(
-            object_path("warp-hub/demo/v1/a b+c.tar.gz"),
-            "/warp-hub/demo/v1/a%20b%2Bc.tar.gz"
+            object_path("wist-hub/demo/v1/a b+c.tar.gz"),
+            "/wist-hub/demo/v1/a%20b%2Bc.tar.gz"
         );
     }
 
@@ -491,13 +491,13 @@ mod tests {
         let oss =
             Oss::new("cn-hangzhou", "examplebucket", "LTAItest", "secret", None).expect("oss");
         let url = oss.presign_get_at(
-            "warp-hub/demo/v1/a.tar.gz",
+            "wist-hub/demo/v1/a.tar.gz",
             120,
             "20250411T064124Z".to_string(),
         );
         assert!(
             url.starts_with(
-                "https://examplebucket.oss-cn-hangzhou.aliyuncs.com/warp-hub/demo/v1/a.tar.gz?"
+                "https://examplebucket.oss-cn-hangzhou.aliyuncs.com/wist-hub/demo/v1/a.tar.gz?"
             ),
             "{url}"
         );

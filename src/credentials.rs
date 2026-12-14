@@ -403,7 +403,7 @@ pub(crate) mod tests {
             .expect("clock")
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "warp-hub-cred-{tag}-{}-{nanos}",
+            "wist-hub-cred-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -411,7 +411,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn peer(tag: &str) -> Arc<Peer> {
-        let config = PeerConfig::new("warp-hub", temp_dir(tag).join("credentials.json"))
+        let config = PeerConfig::new("wist-hub", temp_dir(tag).join("credentials.json"))
             .allow_issuer("wist-cred")
             .known_roles(["admin", "read", "download"]);
         Peer::open(config).expect("open peer")
@@ -437,7 +437,7 @@ pub(crate) mod tests {
             subject: subject.to_string(),
             roles: roles.iter().map(|role| role.to_string()).collect(),
             resources: Default::default(),
-            audience: "warp-hub".to_string(),
+            audience: "wist-hub".to_string(),
             issued_at: now,
             expires_at: now + 3600,
             revision: 1,

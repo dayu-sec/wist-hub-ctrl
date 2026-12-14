@@ -64,7 +64,7 @@ pub fn open_surface(version: &str, base_url: Option<&str>, targets: &[TargetOpti
     json!({
         "openapi": "3.1.0",
         "info": {
-            "title": "warp-hub open API",
+            "title": "wist-hub open API",
             "version": version,
             "description": "制品 / 镜像分发控制面的**开放面**：站点与安装脚本用。\
                 令牌由 wist-cred 签发（角色 download），且必须声明 resources.components。",

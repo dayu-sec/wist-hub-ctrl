@@ -60,20 +60,20 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          cp "target/${{ matrix.target }}/release/warp-hub-ctrl" artifacts/warp-hub-ctrl
-          cp warp-hub-ctrl.example.toml artifacts/warp-hub-ctrl.example.toml
-          tar -czf "warp-hub-ctrl-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
-            -C artifacts warp-hub-ctrl warp-hub-ctrl.example.toml
-          ls -lh "warp-hub-ctrl-${{ github.ref_name }}-${{ matrix.target }}.tar.gz"
+          cp "target/${{ matrix.target }}/release/wist-hub-ctrl" artifacts/wist-hub-ctrl
+          cp wist-hub-ctrl.example.toml artifacts/wist-hub-ctrl.example.toml
+          tar -czf "wist-hub-ctrl-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
+            -C artifacts wist-hub-ctrl wist-hub-ctrl.example.toml
+          ls -lh "wist-hub-ctrl-${{ github.ref_name }}-${{ matrix.target }}.tar.gz"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: warp-hub-ctrl-${{ matrix.target }}
-          path: warp-hub-ctrl-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          name: wist-hub-ctrl-${{ matrix.target }}
+          path: wist-hub-ctrl-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
           if-no-files-found: error
           retention-days: 7
 
-  # 2a/2b. 分架构原生构建镜像，**不用 QEMU**（与 warp-hub-web / wist-field-web 同一套做法）。
+  # 2a/2b. 分架构原生构建镜像，**不用 QEMU**（与 wist-hub-web / wist-field-web 同一套做法）。
   #   镜像本身只做 apt-get + COPY 预编译二进制，但 QEMU 下 apt-get 依然能把一次发布
   #   拖到 30 分钟以上；原生 runner 各跑一次只要一两分钟。
   docker-amd64:
@@ -88,14 +88,14 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: warp-hub-ctrl-x86_64-unknown-linux-gnu
+          name: wist-hub-ctrl-x86_64-unknown-linux-gnu
           path: staged
 
       - name: Stage binary for docker build
         run: |
           set -euo pipefail
           mkdir -p docker/amd64
-          tar -xzf "staged/warp-hub-ctrl-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz" -C docker/amd64
+          tar -xzf "staged/wist-hub-ctrl-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz" -C docker/amd64
           ls -l docker/amd64
 
       - uses: docker/setup-buildx-action@v3
@@ -114,8 +114,8 @@ jobs:
           context: docker
           platforms: linux/amd64
           outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,push=true
-          cache-from: type=gha,scope=warp-hub-ctrl-amd64
-          cache-to: type=gha,mode=max,scope=warp-hub-ctrl-amd64
+          cache-from: type=gha,scope=wist-hub-ctrl-amd64
+          cache-to: type=gha,mode=max,scope=wist-hub-ctrl-amd64
 
       - name: Export digest
         run: |
@@ -144,14 +144,14 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: warp-hub-ctrl-aarch64-unknown-linux-gnu
+          name: wist-hub-ctrl-aarch64-unknown-linux-gnu
           path: staged
 
       - name: Stage binary for docker build
         run: |
           set -euo pipefail
           mkdir -p docker/arm64
-          tar -xzf "staged/warp-hub-ctrl-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz" -C docker/arm64
+          tar -xzf "staged/wist-hub-ctrl-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz" -C docker/arm64
           ls -l docker/arm64
 
       - uses: docker/setup-buildx-action@v3
@@ -170,8 +170,8 @@ jobs:
           context: docker
           platforms: linux/arm64
           outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,push=true
-          cache-from: type=gha,scope=warp-hub-ctrl-arm64
-          cache-to: type=gha,mode=max,scope=warp-hub-ctrl-arm64
+          cache-from: type=gha,scope=wist-hub-ctrl-arm64
+          cache-to: type=gha,mode=max,scope=wist-hub-ctrl-arm64
 
       - name: Export digest
         run: |
@@ -268,14 +268,14 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: warp-hub-ctrl-x86_64-unknown-linux-gnu
+          name: wist-hub-ctrl-x86_64-unknown-linux-gnu
           path: staged
 
       - name: Stage binary for docker build
         run: |
           set -euo pipefail
           mkdir -p docker/amd64
-          tar -xzf "staged/warp-hub-ctrl-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz" -C docker/amd64
+          tar -xzf "staged/wist-hub-ctrl-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz" -C docker/amd64
 
       - uses: docker/setup-buildx-action@v3
 
@@ -293,8 +293,8 @@ jobs:
           context: docker
           platforms: linux/amd64
           outputs: type=image,name=dy-sec.tencentcloudcr.com/cloud/${{ github.event.repository.name }},push-by-digest=true,push=true
-          cache-from: type=gha,scope=warp-hub-ctrl-amd64
-          cache-to: type=gha,mode=max,scope=warp-hub-ctrl-amd64
+          cache-from: type=gha,scope=wist-hub-ctrl-amd64
+          cache-to: type=gha,mode=max,scope=wist-hub-ctrl-amd64
 
       - name: Export digest
         run: |
@@ -324,14 +324,14 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: warp-hub-ctrl-aarch64-unknown-linux-gnu
+          name: wist-hub-ctrl-aarch64-unknown-linux-gnu
           path: staged
 
       - name: Stage binary for docker build
         run: |
           set -euo pipefail
           mkdir -p docker/arm64
-          tar -xzf "staged/warp-hub-ctrl-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz" -C docker/arm64
+          tar -xzf "staged/wist-hub-ctrl-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz" -C docker/arm64
 
       - uses: docker/setup-buildx-action@v3
 
@@ -349,8 +349,8 @@ jobs:
           context: docker
           platforms: linux/arm64
           outputs: type=image,name=dy-sec.tencentcloudcr.com/cloud/${{ github.event.repository.name }},push-by-digest=true,push=true
-          cache-from: type=gha,scope=warp-hub-ctrl-arm64
-          cache-to: type=gha,mode=max,scope=warp-hub-ctrl-arm64
+          cache-from: type=gha,scope=wist-hub-ctrl-arm64
+          cache-to: type=gha,mode=max,scope=wist-hub-ctrl-arm64
 
       - name: Export digest
         run: |
@@ -443,7 +443,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: warp-hub-ctrl-*
+          pattern: wist-hub-ctrl-*
           path: artifacts
           merge-multiple: true
 

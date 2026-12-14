@@ -19,9 +19,9 @@ use axum::routing::any;
 use serde_json::json;
 
 use orion_variate::vars::EnvDict;
-use warp_hub_ctrl::config::Config;
-use warp_hub_ctrl::ledger::MemoryLedger;
-use warp_hub_ctrl::packages;
+use wist_hub_ctrl::config::Config;
+use wist_hub_ctrl::ledger::MemoryLedger;
+use wist_hub_ctrl::packages;
 
 // ── 假 GitHub ──────────────────────────────────────────────────────────────
 
@@ -246,7 +246,7 @@ name = "tx-cos"
 kind = "cos"
 region = "ap-hongkong"
 bucket = "github-1347593047"
-prefix = "warp-hub"
+prefix = "wist-hub"
 secret_id = "AKIDtest"
 secret_key = "secret"
 endpoint = "{cos}"
@@ -280,7 +280,7 @@ name = "ali-oss"
 kind = "oss"
 region = "cn-hongkong"
 bucket = "demo-bucket"
-prefix = "warp-hub"
+prefix = "wist-hub"
 secret_id = "LTAItest"
 secret_key = "secret"
 endpoint = "{oss}"
@@ -316,7 +316,7 @@ async fn release_assets_are_uploaded_and_then_skipped() {
     assert_eq!(first.uploaded, 1, "{first:?}");
     assert_eq!(first.failed, 0, "{first:?}");
     assert_eq!(
-        cos.get("warp-hub/demo/v1.2.3/agent.tar.gz"),
+        cos.get("wist-hub/demo/v1.2.3/agent.tar.gz"),
         Some(b"payload".to_vec())
     );
     assert_eq!(cos.puts(), 1);
@@ -328,7 +328,7 @@ async fn release_assets_are_uploaded_and_then_skipped() {
                 "demo",
                 "v1.2.3",
                 "tx-cos",
-                "warp-hub/demo/v1.2.3/agent.tar.gz"
+                "wist-hub/demo/v1.2.3/agent.tar.gz"
             )
             .as_deref(),
         Some("ok")
@@ -347,7 +347,7 @@ async fn release_assets_are_uploaded_and_then_skipped() {
                 "demo",
                 "v1.2.3",
                 "tx-cos",
-                "warp-hub/demo/v1.2.3/agent.tar.gz"
+                "wist-hub/demo/v1.2.3/agent.tar.gz"
             )
             .as_deref(),
         Some("skipped")
@@ -375,7 +375,7 @@ async fn release_assets_can_go_to_oss() {
     assert_eq!(first.uploaded, 2, "{first:?}");
     assert_eq!(first.failed, 0, "{first:?}");
     assert_eq!(
-        oss.get("warp-hub/demo/v2.0.0/agent.tar.gz"),
+        oss.get("wist-hub/demo/v2.0.0/agent.tar.gz"),
         Some(b"payload".to_vec())
     );
     assert_eq!(oss.puts(), 2);
@@ -414,7 +414,7 @@ async fn a_v_prefixed_release_is_found_for_an_unprefixed_image_tag() {
     assert_eq!(report.uploaded, 1, "{report:?}");
     // key 用**传入的镜像 tag**（1.2.3），不是 Release tag（v1.2.3）。
     assert_eq!(
-        cos.get("warp-hub/demo/1.2.3/agent.tar.gz"),
+        cos.get("wist-hub/demo/1.2.3/agent.tar.gz"),
         Some(b"payload".to_vec())
     );
 }
@@ -448,7 +448,7 @@ registry = "example.invalid"
 kind = "cos"
 region = "ap-hongkong"
 bucket = "demo-bucket"
-prefix = "warp-hub"
+prefix = "wist-hub"
 secret_id = "AKIDtest"
 secret_key = "secret"
 endpoint = "{cos_url}"
@@ -465,12 +465,12 @@ endpoint = "{cos_url}"
         .expect("sync");
     assert_eq!(report.uploaded, 1, "{report:?}");
     assert_eq!(
-        cos.get("warp-hub/demo/v1.2.3/agent.tar.gz"),
+        cos.get("wist-hub/demo/v1.2.3/agent.tar.gz"),
         Some(b"payload".to_vec())
     );
     assert_eq!(
         ledger
-            .object_state("demo", "v1.2.3", "txc", "warp-hub/demo/v1.2.3/agent.tar.gz")
+            .object_state("demo", "v1.2.3", "txc", "wist-hub/demo/v1.2.3/agent.tar.gz")
             .as_deref(),
         Some("ok")
     );

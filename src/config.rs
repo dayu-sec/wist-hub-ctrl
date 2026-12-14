@@ -4,7 +4,7 @@
 //!
 //! 1. **源是白名单**：只有 `[[sources]]` 里登记过的组件能被分发，传别的直接 400；
 //! 2. **凭据只从密钥文件/环境来**：与 `wist-evidence` / `wist-center` 同一套口径 ——
-//!    `${SEC_XXX}` 先查 `WARP_HUB_SEC_FILE` 指向的 YAML（缺省 `~/.galaxy/sec_value.yml`），
+//!    `${SEC_XXX}` 先查 `WIST_HUB_SEC_FILE` 指向的 YAML（缺省 `~/.galaxy/sec_value.yml`），
 //!    再用进程环境变量覆盖；展开后仍含占位符就报错（fail-closed，绝不把 `${...}` 当字面值用）；
 //! 3. **目标命名空间显式**：`namespace` + 源仓库的最后一段（`dayu-sec/wist-field-api`
 //!    → `<namespace>/wist-field-api`），不靠猜前缀。
@@ -17,18 +17,18 @@ use orion_sec::{SecFileFmt, load_sec_dict, load_secfile_by};
 use orion_variate::vars::{EnvChecker, EnvDict, EnvEvaluable, ValueType};
 
 /// 密钥文件路径的环境变量名（与 `WIST_EVIDENCE_SEC_FILE` 同一个用法）。
-const SEC_FILE_ENV: &str = "WARP_HUB_SEC_FILE";
+const SEC_FILE_ENV: &str = "WIST_HUB_SEC_FILE";
 
 /// 运行期新增源的覆盖层目录：主配置同级的 `<配置名>.d/`。
 ///
 /// 例：`conf/sync-hub.toml` → `conf/sync-hub.d/`；
-/// `/root/warp-hub/warp-hub-ctrl.toml` → `/root/warp-hub/warp-hub-ctrl.d/`。
+/// `/root/wist-hub/wist-hub-ctrl.toml` → `/root/wist-hub/wist-hub-ctrl.d/`。
 /// 一个源一个 `<component>.toml`，不再套 `sources/` 子目录。
 pub fn overlay_dir(config_path: &Path) -> PathBuf {
     let stem = config_path
         .file_stem()
         .map(|stem| stem.to_os_string())
-        .unwrap_or_else(|| "warp-hub-ctrl".into());
+        .unwrap_or_else(|| "wist-hub-ctrl".into());
     let parent = config_path.parent().unwrap_or_else(|| Path::new("."));
     let mut dir = stem;
     dir.push(".d");
@@ -424,7 +424,7 @@ impl Config {
     /// 读文件 + 从密钥文件/环境展开 `${...}` + 解析。
     ///
     /// 除了主配置，还会合并主配置同级的 `<配置名>.d/*.toml`（运行期新增的源）。
-    /// 覆盖层只接受 `[[sources]]`：它是 `warp-hub-web` 写出来的，不碰主配置、
+    /// 覆盖层只接受 `[[sources]]`：它是 `wist-hub-web` 写出来的，不碰主配置、
     /// 不把凭据写进主文件。
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let dict = secret_dict()?;
@@ -657,7 +657,7 @@ impl Config {
 
 /// 密钥字典：先读密钥文件，再用进程环境变量覆盖（环境优先，与 evidence 同口径）。
 ///
-/// 没配 `WARP_HUB_SEC_FILE` 时走 orion 的默认落点（`~/.galaxy/sec_value.yml`）；
+/// 没配 `WIST_HUB_SEC_FILE` 时走 orion 的默认落点（`~/.galaxy/sec_value.yml`）；
 /// 本机没有这个文件也能跑（只用到环境变量时），但**绝不会静默把凭据当空串**：
 /// 展开阶段发现变量未定义会直接失败并点名。
 fn secret_dict() -> anyhow::Result<EnvDict> {
@@ -781,7 +781,7 @@ name = "tx-cos"
 kind = "cos"
 region = "ap-hongkong"
 bucket = "github-1347593047"
-prefix = "warp-hub"
+prefix = "wist-hub"
 secret_id = "AKIDtest"
 secret_key = "secret"
 
@@ -796,7 +796,7 @@ secret_key = "secret"
         let storage = config.storage("tx-cos").expect("storage");
         assert_eq!(
             storage.key("demo", "v1.2.3", "agent.tar.gz"),
-            "warp-hub/demo/v1.2.3/agent.tar.gz"
+            "wist-hub/demo/v1.2.3/agent.tar.gz"
         );
     }
 
@@ -820,7 +820,7 @@ secret_key = "secret"
         assert_eq!(storage.kind, "oss");
         assert_eq!(
             storage.key("demo", "v1.2.3", "agent.tar.gz"),
-            "warp-hub/demo/v1.2.3/agent.tar.gz"
+            "wist-hub/demo/v1.2.3/agent.tar.gz"
         );
     }
 
@@ -857,7 +857,7 @@ password = "p"
 kind = "cos"
 region = "ap-guangzhou"
 bucket = "wist-1347593047"
-prefix = "warp-hub"
+prefix = "wist-hub"
 secret_id = "ak"
 secret_key = "sk"
 "#;
@@ -923,9 +923,9 @@ secret_key = "sk"
 
     #[test]
     fn a_missing_secret_is_named() {
-        let err = Config::parse_with("token = \"${SEC_WARP_HUB_TEST_MISSING}\"", &EnvDict::new())
+        let err = Config::parse_with("token = \"${SEC_WIST_HUB_TEST_MISSING}\"", &EnvDict::new())
             .unwrap_err();
-        assert!(err.to_string().contains("SEC_WARP_HUB_TEST_MISSING"));
+        assert!(err.to_string().contains("SEC_WIST_HUB_TEST_MISSING"));
     }
 
     /// 密钥文件的键（orion 统一成 `SEC_` 前缀、全大写）能被 `${...}` 展开。
@@ -944,7 +944,7 @@ secret_key = "sk"
     /// 密钥文件：键会被 orion 规范成 `SEC_` 前缀 + 全大写，配置里用 `${SEC_...}` 引用。
     #[test]
     fn a_secret_file_is_loaded_and_keys_are_normalized() {
-        let dir = std::env::temp_dir().join(format!("warp-hub-sec-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wist-hub-sec-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("sec-value.yml");
         std::fs::write(&path, "tcr_password: from-file\n").expect("write");

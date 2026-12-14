@@ -80,7 +80,7 @@ pub struct Github {
 impl Github {
     pub fn new(api: &str, token: Option<&str>) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
-            .user_agent(format!("warp-hub-ctrl/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("wist-hub-ctrl/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(300))
             .build()?;

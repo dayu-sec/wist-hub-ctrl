@@ -1,9 +1,9 @@
-# warp-hub-ctrl 示例配置
+# wist-hub-ctrl 示例配置
 #
-# 凭据只写 `${SEC_XXX}`（从 `WARP_HUB_SEC_FILE` 指向的密钥文件读，环境变量可覆盖；
+# 凭据只写 `${SEC_XXX}`（从 `WIST_HUB_SEC_FILE` 指向的密钥文件读，环境变量可覆盖；
 # 变量缺失会在加载期报错并点名），不要在这里落明文。
 #
-# 运行期新增的源（`warp-hub-web` 的「添加源」）写到同级的
+# 运行期新增的源（`wist-hub-web` 的「添加源」）写到同级的
 # `<配置名>.d/<component>.toml`（0600），启动时自动合并；
 # 推荐布局：`conf/sync-hub.toml` + `conf/sync-hub.d/`。
 # 不需要手工改本文件的 [[sources]]。
@@ -14,15 +14,15 @@
 listen_addr = "127.0.0.1:19300"
 # break-glass 管理口令：配了就只能应急用（命中打 warn）；
 # 日常入口应该走下面的 `[credentials]`（wist-cred 签发）。两者至少配一个。
-token = "${SEC_WARP_HUB_ADMIN_TOKEN}"
+token = "${SEC_WIST_HUB_ADMIN_TOKEN}"
 
 # ── 管理面访问凭据（wist-cred 的验证方 X）────────────────────────────────
 # 材料全部来自接入命令落的 `cred.toml`（`[identity]` + `[verify]`）；这里只写一句 `file`。
-# 接入命令（在 warp-hub 主机、栈根目录跑）：
+# 接入命令（在 wist-hub 主机、栈根目录跑）：
 #   curl -fsSLk 'https://cred.example.com:4444/enroll/wot_…/join.sh' \
 #     | bash -s -- --dir './identity/hub/cred' --roles admin,read,download
 # 部署时记得在 wist-cred 侧把本服务的收数地址登记成
-#   https://<warp-hub 主机>:3103/api/v1/internal/credentials
+#   https://<wist-hub 主机>:3103/api/v1/internal/credentials
 # 配了这一段之后：管理面先认 `wcr_…` 凭据 token，`[server] token` 仅作 break-glass。
 # [credentials]
 # file = "./identity/hub/cred/cred.toml"
@@ -51,7 +51,7 @@ token = "${SEC_WARP_HUB_ADMIN_TOKEN}"
 
 [ledger]
 # PG 账本；不配 = 内存账本（只用于本地联调，重启即丢）。
-database_url = "${SEC_WARP_HUB_DB_URL}"
+database_url = "${SEC_WIST_HUB_DB_URL}"
 
 # ── 轮询：从源 registry 的 tags/list 发现新 tag（只出不进，不需要 webhook）─────
 # `enabled` 只控制 `serve` 里的后台轮询；`poll` 子命令不受它限制（手工跑一轮）。
@@ -103,7 +103,7 @@ password = "${SEC_TCR_PASSWORD}"
 kind = "cos"
 region = "ap-guangzhou"
 bucket = "wist-1347593047"
-prefix = "warp-hub"
+prefix = "wist-hub"
 secret_id = "${SEC_TX_COS_SECRET_ID}"
 secret_key = "${SEC_TX_COS_SECRET_KEY}"
 
@@ -118,8 +118,8 @@ secret_key = "${SEC_TX_COS_SECRET_KEY}"
 # [targets.storage]
 # kind = "oss"
 # region = "cn-hongkong"
-# bucket = "warp-hub-artifacts"
-# prefix = "warp-hub"
+# bucket = "wist-hub-artifacts"
+# prefix = "wist-hub"
 # secret_id = "${SEC_ALI_OSS_ACCESS_KEY_ID}"
 # secret_key = "${SEC_ALI_OSS_ACCESS_KEY_SECRET}"
 
@@ -150,5 +150,5 @@ secret_key = "${SEC_TX_COS_SECRET_KEY}"
 # username = "${SEC_HARBOR_ROBOT}"
 # password = "${SEC_HARBOR_SECRET}"
 # 自签证书：给 CA，不要直接 insecure。
-# ca_file = "/etc/warp-hub/ca.pem"
+# ca_file = "/etc/wist-hub/ca.pem"
 # insecure = false
