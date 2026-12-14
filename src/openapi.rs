@@ -10,10 +10,57 @@ use serde_json::{Value, json};
 /// 没配对外基址时给调用方的占位符（与文档 §4.1 一致）。
 pub const PLACEHOLDER_BASE: &str = "https://<开放面地址>";
 
-pub fn open_surface(version: &str, base_url: Option<&str>) -> Value {
+/// 一个可选的 target（云 / 地域端点）。OpenAPI 用它的名字生成有限枚举，
+/// 用 hint 说明这朵云/这个地域的实际落点。
+#[derive(Debug, Clone)]
+pub struct TargetOption {
+    pub name: String,
+    pub hint: String,
+}
+
+pub fn open_surface(version: &str, base_url: Option<&str>, targets: &[TargetOption]) -> Value {
     let server = base_url
         .filter(|url| !url.trim().is_empty())
         .unwrap_or(PLACEHOLDER_BASE);
+
+    let target_parameter = if targets.is_empty() {
+        None
+    } else {
+        let names: Vec<&str> = targets.iter().map(|target| target.name.as_str()).collect();
+        let hints = targets
+            .iter()
+            .map(|target| format!("{}（{}）", target.name, target.hint))
+            .collect::<Vec<_>>()
+            .join("；");
+        Some(json!({
+            "name": "target",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": names },
+            "description": format!(
+                "目标云/地域端点（[[targets]].name）。可选：{hints}。省略 = source + 全部 target（目录用途）"
+            )
+        }))
+    };
+    let mut downloads_parameters = vec![
+        json!({
+            "name": "component",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "minLength": 1 }
+        }),
+        json!({
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" },
+            "description": "省略时取最近一次分发，或 hub_object 的最新版本"
+        }),
+    ];
+    if let Some(parameter) = target_parameter {
+        downloads_parameters.push(parameter);
+    }
+
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -48,36 +95,16 @@ pub fn open_surface(version: &str, base_url: Option<&str>) -> Value {
             },
             "/open/v1/components/{component}/downloads": {
                 "get": {
-                    "summary": "组件下载地址",
-                    "description": "镜像引用 + Release 包预签名 URL。只返回凭据 resources.components 范围内的组件。",
-                    "parameters": [
-                        {
-                            "name": "component",
-                            "in": "path",
-                            "required": true,
-                            "schema": { "type": "string", "minLength": 1 }
-                        },
-                        {
-                            "name": "version",
-                            "in": "query",
-                            "required": false,
-                            "schema": { "type": "string" },
-                            "description": "省略时取最近一次分发，或 hub_object 的最新版本"
-                        },
-                        {
-                            "name": "expires",
-                            "in": "query",
-                            "required": false,
-                            "schema": { "type": "integer", "minimum": 30, "maximum": 3600, "default": 300 },
-                            "description": "预签名 URL 有效期（秒）"
-                        }
-                    ],
+                    "summary": "组件下载地址（可按 target 选云 / 地域）",
+                    "description": "镜像引用 + Release 包预签名 URL。只返回凭据 resources.components 范围内的组件。\
+                        指定 target 时只返回该 target 的镜像与它对应存储的包；省略时返回 source + 全部 target，供发现/目录用途。",
+                    "parameters": downloads_parameters,
                     "responses": {
-                        "200": { "description": "component / version / images[] / packages[]" },
+                        "200": { "description": "component / version / expires_in / images[] / packages[]；指定 target 时额外返回 recommended（该 target 的 image 与 packages）。预签名 URL 有效期由服务端固定（300s）" },
                         "400": { "description": "version_required：未给版本且没有可用的分发记录" },
                         "401": { "description": "缺少 / 无效令牌" },
                         "403": { "description": "缺少角色，或凭据没有声明 resources.components" },
-                        "404": { "description": "组件不存在，或不在凭据授权范围（不区分）" },
+                        "404": { "description": "组件不存在、不在凭据授权范围；target 不存在（target_not_found）或目录中定义但当前未配置（target_not_configured）" },
                         "500": { "description": "账本不可用" }
                     }
                 }
@@ -110,12 +137,6 @@ pub fn open_surface(version: &str, base_url: Option<&str>) -> Value {
                             "in": "query",
                             "required": false,
                             "schema": { "type": "string" }
-                        },
-                        {
-                            "name": "expires",
-                            "in": "query",
-                            "required": false,
-                            "schema": { "type": "integer", "minimum": 30, "maximum": 3600, "default": 300 }
                         }
                     ],
                     "responses": {
@@ -137,7 +158,7 @@ pub fn open_surface(version: &str, base_url: Option<&str>) -> Value {
 
 /// 清单里声明的方法 + 路径，供一致性测试用。
 pub fn declared_routes() -> Vec<(String, String)> {
-    let spec = open_surface("0", None);
+    let spec = open_surface("0", None, &[]);
     let mut routes = Vec::new();
     if let Some(paths) = spec["paths"].as_object() {
         for (path, item) in paths {
@@ -149,4 +170,70 @@ pub fn declared_routes() -> Vec<(String, String)> {
         }
     }
     routes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parameters(targets: &[TargetOption]) -> Vec<Value> {
+        let spec = open_surface("0", None, targets);
+        spec["paths"]["/open/v1/components/{component}/downloads"]["get"]["parameters"]
+            .as_array()
+            .expect("parameters")
+            .clone()
+    }
+
+    #[test]
+    fn target_is_a_finite_enum_of_configured_names() {
+        let targets = [
+            TargetOption {
+                name: "txc-cn".to_string(),
+                hint: "dy-sec.tencentcloudcr.com · cos/ap-guangzhou".to_string(),
+            },
+            TargetOption {
+                name: "ali-cn".to_string(),
+                hint: "cn-hangzhou.cr.aliyuncs.com · oss/cn-hangzhou".to_string(),
+            },
+        ];
+        let parameters = parameters(&targets);
+        let target = parameters
+            .iter()
+            .find(|parameter| parameter["name"] == "target")
+            .expect("target parameter");
+        assert_eq!(target["schema"]["enum"], json!(["txc-cn", "ali-cn"]));
+        let description = target["description"].as_str().expect("description");
+        assert!(description.contains("txc-cn"), "{description}");
+        assert!(description.contains("cos/ap-guangzhou"), "{description}");
+    }
+
+    #[test]
+    fn expires_is_not_a_client_input() {
+        let spec = open_surface("0", None, &[]);
+        for path in [
+            "/open/v1/components/{component}/downloads",
+            "/open/v1/download/{component}/{version}/{file}",
+        ] {
+            let parameters = spec["paths"][path]["get"]["parameters"]
+                .as_array()
+                .expect("parameters");
+            assert!(
+                parameters
+                    .iter()
+                    .all(|parameter| parameter["name"] != "expires"),
+                "{path}: {parameters:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_targets_means_no_target_parameter() {
+        let parameters = parameters(&[]);
+        assert!(
+            parameters
+                .iter()
+                .all(|parameter| parameter["name"] != "target"),
+            "{parameters:?}"
+        );
+    }
 }

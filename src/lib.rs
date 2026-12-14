@@ -29,3 +29,4 @@ pub mod packages;
 pub mod poller;
 pub mod store;
 pub mod sync;
+pub mod targets;

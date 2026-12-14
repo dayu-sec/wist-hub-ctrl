@@ -142,7 +142,7 @@ GitHub webhook 不保证重投（失败只能手工 redeliver），漏一条就�
 
 | 编号 | 需求 | 验收 |
 |---|---|---|
-| FR-20 | **订阅是显式清单**：每个订阅项 = `owner/repo` + 制品类型（`image` / `release`）+ 目标集合（如 `["tcr","acr"]`）；未订阅项目一律 400，不发任何上游请求（与 FR-3 同一条 allowlist） | 传未订阅项目 → 400，日志里没有对它的任何上游请求 |
+| FR-20 | **订阅是显式清单**：每个订阅项 = `owner/repo` + 制品类型（`image` / `release`）+ 目标集合（如 `["txc-cn","ali-cn"]`）；未订阅项目一律 400，不发任何上游请求（与 FR-3 同一条 allowlist） | 传未订阅项目 → 400，日志里没有对它的任何上游请求 |
 | FR-21 | **「最新」有明确定义（已实现）**：镜像按 semver 排序（`-alpha` / `-beta` 参与比较且**照常分发**；非 semver 回退字典序），Release 按 `published_at`；`latest_only`（**默认开**）时每个订阅项只搬 semver 最大的、尚无 `ok` 记录的那个；关掉后按版本从新到旧、受 `max_per_round` 约束 | 一次推 3 个 tag，自动分发只搬最新那个；旧 tag 不自动补（回填关掉 `latest_only` 或走 `backfill`） |
 | FR-22 | **两类制品同一套账本**：容器镜像（OCI index + blob）与 GitHub Release 包（assets + `checksums.txt`）都以 `(component, version, target)` 记账；包与镜像用同一份触发与去重纪律 | 同一版本的镜像与包都能在 `GET /api/syncs` 里查到 |
 | FR-23 | **P1 目标只承诺腾讯云 + 阿里云**：镜像 → TCR（`dy-sec.tencentcloudcr.com/cloud/<repo>`）与 ACR（`<region>.cr.aliyuncs.com/<ns>/<repo>`），都走固定凭据；AWS ECR / SWR / Harbor 保留在同一套配置模型里，P2 再接 | 同一版本在 TCR 与 ACR 的 digest 一致；加云不改代码 |
@@ -168,13 +168,13 @@ api = "https://api.github.com"
 token = "${SEC_GITHUB_TOKEN}"   # releases = true 时必须（未认证 API 只有 60 次/小时）
 
 [[targets]]
-name = "txc"
+name = "txc-cn"
 registry = "dy-sec.tencentcloudcr.com"
 namespace = "cloud"
 username = "${SEC_TCR_USERNAME}"
 password = "${SEC_TCR_PASSWORD}"
 
-# 腾讯的「S3」就是 COS：作为 txc 这个 target 的子项
+# 腾讯的「S3」就是 COS：作为 txc-cn 这个 target 的子项
 [targets.storage]
 kind = "cos"
 region = "ap-guangzhou"
@@ -183,9 +183,9 @@ prefix = "warp-hub"          # 对象 key = <prefix>/<component>/<version>/<file
 secret_id = "${SEC_TX_COS_SECRET_ID}"
 secret_key = "${SEC_TX_COS_SECRET_KEY}"
 
-# 阿里云同理：ACR + OSS（作为 acr target 的子项）
+# 阿里云同理：ACR + OSS（作为 ali-cn target 的子项）
 # [[targets]]
-# name = "acr"
+# name = "ali-cn"
 # ...
 # [targets.storage]
 # kind = "oss"
@@ -202,7 +202,7 @@ component = "wist-field-api"
 registry = "ghcr.io"
 repository = "dayu-sec/wist-field-api"
 releases = true
-storage = ["txc"]            # 选 target 的包存储；省略 = 全部 target 存储
+storage = ["txc-cn"]         # 选 target 的包存储；省略 = 全部 target 存储
 ```
 
 - `releases = true` 要求配 `[github] token` 和至少一个 target storage：轮询每分钟都会查一次 API，
@@ -268,14 +268,14 @@ GET  /api/syncs/{id}
 POST /api/sources          {repo}   # owner/repo 或 GitHub URL；镜像/组件名/Release 开关自动推导
 GET  /api/sources/{component}/artifacts   # best-effort：ghcr tags + GitHub Releases/assets
 GET  /api/components
-GET  /api/components/{component}/downloads?version=&expires=
-GET  /api/downloads/{component}/{version}/{file}?storage=&expires=   # 302 现签 URL
+GET  /api/components/{component}/downloads?version=&target=
+GET  /api/downloads/{component}/{version}/{file}?storage=   # 302 现签 URL
 POST /api/syncs/{id}/retry {targets?}
 
 # HTTP：开放面（站点 / 安装脚本，download 角色 + resources.components）
 GET  /open/v1/meta
-GET  /open/v1/components/{component}/downloads?version=&expires=
-GET  /open/v1/download/{component}/{version}/{file}?storage=&expires=   # 302 现签 URL
+GET  /open/v1/components/{component}/downloads?version=&target=
+GET  /open/v1/download/{component}/{version}/{file}?storage=   # 302 现签 URL
 ```
 
 - **已实现（P1）**：`/livez`、`/healthz`、`/api/targets`、`/api/syncs`、`/api/syncs/{id}`、
@@ -292,7 +292,7 @@ GET  /open/v1/download/{component}/{version}/{file}?storage=&expires=   # 302 �
   `GET /api/downloads/{component}/{version}/{file}`；开放面同一份数据在
   `GET /open/v1/components/{component}/downloads` / `GET /open/v1/download/{component}/{version}/{file}`。
   返回镜像引用与 COS/OSS 预签名 GET URL；
-  `version` 省略取最近一次 run 或 `hub_object` 最新版本，`expires` 默认 300s（30–3600）。
+  `version` 省略取最近一次 run 或 `hub_object` 最新版本；预签名 URL 有效期由服务端固定 300s。
   稳定链接是 302，预签名 URL 过期前可直接下载。见 §17「下载面」。
 
 ## 8. 可靠性

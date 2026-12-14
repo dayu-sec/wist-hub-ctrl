@@ -571,7 +571,7 @@ async fn open_meta(State(state): State<AppState>) -> Response {
             {
                 "method": "GET",
                 "path": "/open/v1/components/{component}/downloads",
-                "summary": "镜像引用 + Release 包签名 URL（按 credential 的 components 范围过滤）",
+                "summary": "镜像引用 + Release 包签名 URL（按 credential 范围；可按 target 选云/地域）",
             },
             {
                 "method": "GET",
@@ -679,7 +679,7 @@ async fn api_meta(State(state): State<AppState>) -> Response {
                 {
                     "method": "GET",
                     "path": "/open/v1/components/{component}/downloads",
-                    "summary": "镜像引用 + Release 包签名 URL（按凭据范围过滤）",
+                    "summary": "镜像引用 + Release 包签名 URL（按凭据范围；可按 target 选云/地域）",
                 },
                 {
                     "method": "GET",
@@ -737,16 +737,15 @@ async fn list_components(State(state): State<AppState>) -> Response {
 struct DownloadsQuery {
     #[serde(default)]
     version: Option<String>,
+    /// 目标云/地域端点（`[[targets]].name`）。省略时返回 source + 全部 target（目录用途）。
     #[serde(default)]
-    expires: Option<u64>,
+    target: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RedirectQuery {
     #[serde(default)]
     storage: Option<String>,
-    #[serde(default)]
-    expires: Option<u64>,
 }
 
 /// 对象存储端点清单：只给地址，**不回声任何凭据**。
@@ -776,6 +775,9 @@ fn storage_json(storage: &crate::config::Storage, target: Option<&str>) -> serde
         "has_credentials": storage.secret_id.is_some() && storage.secret_key.is_some(),
     })
 }
+
+/// 预签名下载 URL 的有效期：服务端策略，不接受调用方覆盖。
+const PRESIGN_TTL_SECS: u64 = 300;
 
 /// 表面：同一个 handler 服务两个监听，但**路径前缀不同**（稳定链接要指向自己那一面）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -858,7 +860,30 @@ async fn component_downloads_response(
         }
     };
 
-    let expires = query.expires.unwrap_or(300).clamp(30, 3600);
+    let target_filter = query
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(name) = target_filter
+        && config.target(name).is_none()
+    {
+        let (code, message) = if crate::targets::profile(name).is_some() {
+            (
+                "target_not_configured",
+                "target is defined in the catalog but not configured on this hub",
+            )
+        } else {
+            ("target_not_found", "no such target")
+        };
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"code": code, "message": message}})),
+        )
+            .into_response();
+    }
+
+    let expires = PRESIGN_TTL_SECS;
     let run = state
         .ledger
         .latest(&component, &version)
@@ -873,17 +898,23 @@ async fn component_downloads_response(
         by_target.insert(detail.target.clone(), detail);
     }
 
-    let mut images = vec![json!({
-        "target": "source",
-        "reference": format!(
-            "{}/{}:{version}",
-            source.registry.trim_end_matches('/'),
-            source.repository
-        ),
-        "state": "source",
-        "digest": null,
-    })];
+    let mut images = Vec::new();
+    if target_filter.is_none() {
+        images.push(json!({
+            "target": "source",
+            "reference": format!(
+                "{}/{}:{version}",
+                source.registry.trim_end_matches('/'),
+                source.repository
+            ),
+            "state": "source",
+            "digest": null,
+        }));
+    }
     for target in &config.targets {
+        if target_filter.is_some_and(|name| target.name != name) {
+            continue;
+        }
         let detail = by_target.get(&target.name);
         images.push(json!({
             "target": target.name,
@@ -907,6 +938,9 @@ async fn component_downloads_response(
     let mut packages = Vec::new();
     for object in objects {
         if object.state != "ok" && object.state != "skipped" {
+            continue;
+        }
+        if target_filter.is_some_and(|name| object.storage != name) {
             continue;
         }
         let file = object
@@ -953,14 +987,26 @@ async fn component_downloads_response(
         packages.push(entry);
     }
 
-    Json(json!({
+    // 给了 target 时，把该目标的地址单独投影成 recommended：
+    // image 是唯一的镜像地址；packages 可能多个（不同平台/文件），全部保留让调用方按需选。
+    let recommended = target_filter.map(|name| {
+        json!({
+            "target": name,
+            "image": images.first().cloned(),
+            "packages": packages.clone(),
+        })
+    });
+    let mut response = json!({
         "component": component,
         "version": version,
         "expires_in": expires,
         "images": images,
         "packages": packages,
-    }))
-    .into_response()
+    });
+    if let Some(recommended) = recommended {
+        response["recommended"] = recommended;
+    }
+    Json(response).into_response()
 }
 
 /// 稳定的下载路径：现签一个短时 URL 并 302。
@@ -1030,7 +1076,7 @@ async fn download_redirect_response(
         Ok(store) => store,
         Err(err) => return server_error("storage_unavailable", &err.to_string()),
     };
-    let expires = query.expires.unwrap_or(300).clamp(30, 3600);
+    let expires = PRESIGN_TTL_SECS;
     let url = store.presign_get(&object.key, expires);
     (
         StatusCode::FOUND,
@@ -1435,7 +1481,35 @@ async fn api_status(State(state): State<AppState>) -> Response {
     let open = config.open.as_ref();
     let checked_at_ms = now_ms();
     let base_url = open.and_then(|open| open.base_url());
-    let openapi = crate::openapi::open_surface(env!("CARGO_PKG_VERSION"), base_url.as_deref());
+    // 契约层目录是全集（云 × 大区）；当前部署配置的 target 覆盖/补充其实际落点。
+    let mut targets: Vec<crate::openapi::TargetOption> = crate::targets::TARGET_CATALOG
+        .iter()
+        .map(|profile| crate::openapi::TargetOption {
+            name: profile.id.to_string(),
+            hint: profile.hint.to_string(),
+        })
+        .collect();
+    for target in &config.targets {
+        let hint = match &target.storage {
+            Some(storage) => {
+                format!("{} · {}/{}", target.registry, storage.kind, storage.region)
+            }
+            None => target.registry.clone(),
+        };
+        match targets.iter_mut().find(|item| item.name == target.name) {
+            Some(existing) => {
+                if existing.hint != hint {
+                    existing.hint = format!("{} · {}", existing.hint, hint);
+                }
+            }
+            None => targets.push(crate::openapi::TargetOption {
+                name: target.name.clone(),
+                hint,
+            }),
+        }
+    }
+    let openapi =
+        crate::openapi::open_surface(env!("CARGO_PKG_VERSION"), base_url.as_deref(), &targets);
     // listener 只有在 cred 就位时才启动；没 cred 仍返回基址与 spec（页面要显示真实地址）。
     let enabled = open.is_some() && state.credentials.is_some();
     let interfaces = match open {
@@ -1724,7 +1798,7 @@ mod tests {
     use crate::config::Config;
     use crate::config_store::ConfigStore;
     use crate::credentials::{CredentialRuntime, tests as cred_tests};
-    use crate::ledger::MemoryLedger;
+    use crate::ledger::{Ledger, MemoryLedger, ObjectRecord};
 
     #[test]
     fn parses_the_common_github_repo_forms() {
@@ -1751,7 +1825,7 @@ mod tests {
         let mut text = String::from(
             r#"
 [[targets]]
-name = "tcr"
+name = "txc-cn"
 registry = "example.invalid"
 namespace = "cloud"
 "#,
@@ -1895,6 +1969,47 @@ public_base_url = "https://dl.example.com"
 component = "wist-field-api"
 registry = "ghcr.io"
 repository = "dayu-sec/wist-field-api"
+
+[[targets]]
+name = "txc-cn"
+registry = "dy-sec.tencentcloudcr.com"
+namespace = "cloud"
+
+[targets.storage]
+kind = "cos"
+region = "ap-guangzhou"
+bucket = "wist-test"
+secret_id = "test-id"
+secret_key = "test-key"
+
+[[targets]]
+name = "txc-hk"
+registry = "dy-sec-hk.tencentcloudcr.com"
+namespace = "cloud"
+
+[targets.storage]
+kind = "cos"
+region = "ap-hongkong"
+bucket = "wist-test-hk"
+secret_id = "test-id"
+secret_key = "test-key"
+
+[[targets]]
+name = "ali-cn"
+registry = "cn-hangzhou.cr.aliyuncs.com"
+namespace = "cloud"
+
+[targets.storage]
+kind = "oss"
+region = "cn-hangzhou"
+bucket = "ali-test"
+secret_id = "test-id"
+secret_key = "test-key"
+
+[[targets]]
+name = "ali-hk"
+registry = "cn-hongkong.cr.aliyuncs.com"
+namespace = "cloud"
 "#,
             &EnvDict::new(),
         )
@@ -1902,6 +2017,15 @@ repository = "dayu-sec/wist-field-api"
     }
 
     async fn open_app(token: &str, roles: &[&str], components: Option<&[&str]>) -> axum::Router {
+        open_app_with_ledger(token, roles, components, Arc::new(MemoryLedger::new())).await
+    }
+
+    async fn open_app_with_ledger(
+        token: &str,
+        roles: &[&str],
+        components: Option<&[&str]>,
+        ledger: Arc<MemoryLedger>,
+    ) -> axum::Router {
         let peer = cred_tests::peer("open");
         let entry = match components {
             Some(components) => cred_tests::scoped_entry(token, "site", roles, components),
@@ -1911,7 +2035,7 @@ repository = "dayu-sec/wist-field-api"
         let runtime = CredentialRuntime::for_tests(peer, vec!["admin".to_string()]);
         open_router(AppState {
             config: Arc::new(ConfigStore::in_memory(open_config())),
-            ledger: Arc::new(MemoryLedger::new()),
+            ledger,
             credentials: Some(Arc::new(runtime)),
         })
     }
@@ -1978,6 +2102,384 @@ repository = "dayu-sec/wist-field-api"
     }
 
     #[tokio::test]
+    async fn open_downloads_can_select_a_target() {
+        let app = open_app("wcr-dl", &["download"], Some(&["wist-field-api"])).await;
+
+        // 不指定 target：保留目录语义（source + 全部 target）。
+        let (status, body) = get(
+            &app,
+            "/open/v1/components/wist-field-api/downloads?version=v1.0.0",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let targets: Vec<&str> = body["images"]
+            .as_array()
+            .expect("images")
+            .iter()
+            .map(|image| image["target"].as_str().expect("target"))
+            .collect();
+        assert_eq!(
+            targets,
+            vec!["source", "txc-cn", "txc-hk", "ali-cn", "ali-hk"]
+        );
+        assert!(body.get("recommended").is_none());
+
+        // 大陆：返回大陆端点；香港：返回香港端点（地址按 target 变化）。
+        let (status, body) = get(
+            &app,
+            "/open/v1/components/wist-field-api/downloads?version=v1.0.0&target=txc-cn",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["recommended"]["image"]["reference"],
+            "dy-sec.tencentcloudcr.com/cloud/wist-field-api:v1.0.0"
+        );
+        assert_eq!(body["recommended"]["target"], "txc-cn");
+
+        let (status, body) = get(
+            &app,
+            "/open/v1/components/wist-field-api/downloads?version=v1.0.0&target=txc-hk",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["recommended"]["image"]["reference"],
+            "dy-sec-hk.tencentcloudcr.com/cloud/wist-field-api:v1.0.0"
+        );
+
+        // 阿里云大陆也能被单独选中。
+        let (status, body) = get(
+            &app,
+            "/open/v1/components/wist-field-api/downloads?version=v1.0.0&target=ali-cn",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["recommended"]["image"]["reference"],
+            "cn-hangzhou.cr.aliyuncs.com/cloud/wist-field-api:v1.0.0"
+        );
+
+        // 没配 storage 的阿里云香港 target：镜像仍可推荐，包为空。
+        let (status, body) = get(
+            &app,
+            "/open/v1/components/wist-field-api/downloads?version=v1.0.0&target=ali-hk",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["recommended"]["image"]["reference"],
+            "cn-hongkong.cr.aliyuncs.com/cloud/wist-field-api:v1.0.0"
+        );
+        assert!(
+            body["recommended"]["packages"]
+                .as_array()
+                .expect("recommended packages")
+                .is_empty()
+        );
+
+        // 目录里定义了但当前未配置：明确 404 target_not_configured。
+        let (status, body) = get(
+            &app,
+            "/open/v1/components/wist-field-api/downloads?version=v1.0.0&target=aws-cn",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "target_not_configured");
+
+        // target 两端空白被忽略；旧 expires 参数被忽略，固定 300s。
+        let (status, body) = get(
+            &app,
+            "/open/v1/components/wist-field-api/downloads?version=v1.0.0&target=%20txc-cn%20&expires=9999",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["recommended"]["target"], "txc-cn");
+        assert_eq!(body["expires_in"], 300);
+
+        // target 大小写敏感：完全未知的 target 返回 404 target_not_found。
+        for target in ["TXC-CN", "missing"] {
+            let (status, body) = get(
+                &app,
+                &format!(
+                    "/open/v1/components/wist-field-api/downloads?version=v1.0.0&target={target}"
+                ),
+                Some("wcr-dl"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(body["error"]["code"], "target_not_found");
+        }
+    }
+
+    #[tokio::test]
+    async fn open_downloads_target_filters_packages() {
+        let ledger = Arc::new(MemoryLedger::new());
+        for (storage, file, state) in [
+            ("txc-cn", "cn-a.tar.gz", "ok"),
+            ("txc-cn", "cn-b.tar.gz", "skipped"),
+            ("txc-cn", "cn-failed.tar.gz", "failed"),
+            ("txc-hk", "hk.tar.gz", "ok"),
+            ("ali-cn", "ali.tar.gz", "ok"),
+            ("other", "other.tar.gz", "ok"),
+        ] {
+            ledger
+                .object(ObjectRecord {
+                    component: "wist-field-api",
+                    version: "v1.0.0",
+                    storage,
+                    key: file,
+                    size: 1,
+                    sha256: None,
+                    state,
+                })
+                .await
+                .expect("record object");
+        }
+        let app =
+            open_app_with_ledger("wcr-dl", &["download"], Some(&["wist-field-api"]), ledger).await;
+
+        let (status, body) = get(
+            &app,
+            "/open/v1/components/wist-field-api/downloads?version=v1.0.0&target=txc-cn",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let packages = body["packages"].as_array().expect("packages");
+        assert_eq!(packages.len(), 2, "{body}");
+        assert!(
+            packages
+                .iter()
+                .all(|package| package["storage"] == "txc-cn"),
+            "{body}"
+        );
+        let files: std::collections::BTreeSet<&str> = packages
+            .iter()
+            .map(|package| package["file"].as_str().expect("file"))
+            .collect();
+        assert_eq!(files, ["cn-a.tar.gz", "cn-b.tar.gz"].into_iter().collect());
+        assert_eq!(body["expires_in"], 300);
+        let recommended = body["recommended"]["packages"]
+            .as_array()
+            .expect("recommended packages");
+        // 同一 target 的多个包全部保留，不替调用方选一个；failed 对象不出现。
+        assert_eq!(recommended.len(), 2, "{body}");
+        assert!(
+            recommended
+                .iter()
+                .all(|package| package["storage"] == "txc-cn"),
+            "{body}"
+        );
+
+        // 香港 target 只拿香港存储的包。
+        let (status, body) = get(
+            &app,
+            "/open/v1/components/wist-field-api/downloads?version=v1.0.0&target=txc-hk",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["recommended"]["packages"][0]["storage"], "txc-hk");
+        assert_eq!(body["recommended"]["packages"][0]["file"], "hk.tar.gz");
+
+        // 阿里云 target 的包来自 OSS，地址带地域信息。
+        let (status, body) = get(
+            &app,
+            "/open/v1/components/wist-field-api/downloads?version=v1.0.0&target=ali-cn",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["recommended"]["image"]["reference"],
+            "cn-hangzhou.cr.aliyuncs.com/cloud/wist-field-api:v1.0.0"
+        );
+        let ali_packages = body["recommended"]["packages"]
+            .as_array()
+            .expect("recommended packages");
+        assert_eq!(ali_packages.len(), 1, "{body}");
+        assert_eq!(ali_packages[0]["storage"], "ali-cn");
+        assert_eq!(ali_packages[0]["provider"], "oss");
+        assert_eq!(ali_packages[0]["region"], "cn-hangzhou");
+        assert_eq!(
+            ali_packages[0]["endpoint"],
+            "https://ali-test.oss-cn-hangzhou.aliyuncs.com"
+        );
+
+        // 没配 storage 的 target：镜像仍可推荐，但包为空。
+        let (status, body) = get(
+            &app,
+            "/open/v1/components/wist-field-api/downloads?version=v1.0.0&target=ali-hk",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["recommended"]["packages"]
+                .as_array()
+                .expect("recommended packages")
+                .is_empty()
+        );
+
+        // 不传 target：全部合法对象（ok/skipped）都出现，failed 被过滤。
+        let (status, body) = get(
+            &app,
+            "/open/v1/components/wist-field-api/downloads?version=v1.0.0",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let all_files: std::collections::BTreeSet<&str> = body["packages"]
+            .as_array()
+            .expect("packages")
+            .iter()
+            .map(|package| package["file"].as_str().expect("file"))
+            .collect();
+        assert_eq!(
+            all_files,
+            [
+                "ali.tar.gz",
+                "cn-a.tar.gz",
+                "cn-b.tar.gz",
+                "hk.tar.gz",
+                "other.tar.gz"
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert!(body.get("recommended").is_none());
+    }
+
+    #[tokio::test]
+    async fn open_downloads_target_uses_latest_object_version_when_version_is_omitted() {
+        let ledger = Arc::new(MemoryLedger::new());
+        ledger
+            .object(ObjectRecord {
+                component: "wist-field-api",
+                version: "v2.0.0",
+                storage: "txc-cn",
+                key: "wist-field-api/v2.0.0/latest.tar.gz",
+                size: 1,
+                sha256: None,
+                state: "ok",
+            })
+            .await
+            .expect("record object");
+        let app =
+            open_app_with_ledger("wcr-dl", &["download"], Some(&["wist-field-api"]), ledger).await;
+
+        let (status, body) = get(
+            &app,
+            "/open/v1/components/wist-field-api/downloads?target=txc-cn",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["version"], "v2.0.0");
+        assert_eq!(
+            body["recommended"]["image"]["reference"],
+            "dy-sec.tencentcloudcr.com/cloud/wist-field-api:v2.0.0"
+        );
+        let packages = body["recommended"]["packages"]
+            .as_array()
+            .expect("recommended packages");
+        assert_eq!(packages.len(), 1, "{body}");
+        assert_eq!(packages[0]["file"], "latest.tar.gz");
+
+        // target 校验先于版本解析：即使没给 version，未知/未配置 target 也是 404。
+        for target in ["aws-cn", "missing"] {
+            let (status, body) = get(
+                &app,
+                &format!("/open/v1/components/wist-field-api/downloads?target={target}"),
+                Some("wcr-dl"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn open_download_redirect_signs_only_the_selected_storage_object() {
+        let ledger = Arc::new(MemoryLedger::new());
+        ledger
+            .object(ObjectRecord {
+                component: "wist-field-api",
+                version: "v1.0.0",
+                storage: "txc-cn",
+                key: "wist-field-api/v1.0.0/a.tar.gz",
+                size: 1,
+                sha256: None,
+                state: "ok",
+            })
+            .await
+            .expect("record object");
+        ledger
+            .object(ObjectRecord {
+                component: "wist-field-api",
+                version: "v1.0.0",
+                storage: "other",
+                key: "wist-field-api/v1.0.0/a.tar.gz",
+                size: 1,
+                sha256: None,
+                state: "ok",
+            })
+            .await
+            .expect("record other object");
+        let app =
+            open_app_with_ledger("wcr-dl", &["download"], Some(&["wist-field-api"]), ledger).await;
+
+        let request = Request::builder()
+            .method("GET")
+            .uri("/open/v1/download/wist-field-api/v1.0.0/a.tar.gz?storage=txc-cn")
+            .header("authorization", "Bearer wcr-dl")
+            .body(Body::empty())
+            .expect("request");
+        let response = app.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let location = response
+            .headers()
+            .get("location")
+            .expect("location")
+            .to_str()
+            .expect("location string");
+        assert!(
+            location.contains("wist-test.cos.ap-guangzhou.myqcloud.com"),
+            "{location}"
+        );
+        assert!(
+            location.contains("wist-field-api/v1.0.0/a.tar.gz"),
+            "{location}"
+        );
+
+        // storage 不存在 → 404 artifact_not_found（不是 500）。
+        let (status, body) = get(
+            &app,
+            "/open/v1/download/wist-field-api/v1.0.0/a.tar.gz?storage=missing",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "artifact_not_found");
+
+        // 不在 credential 组件范围内 → 404（不区分不存在与无权）。
+        let (status, body) = get(
+            &app,
+            "/open/v1/download/wist-field-web/v1.0.0/a.tar.gz?storage=txc-cn",
+            Some("wcr-dl"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
+    #[tokio::test]
     async fn open_meta_lists_only_the_open_surface() {
         let app = open_app("wcr-dl", &["download"], Some(&["wist-field-api"])).await;
         let (status, body) = get(&app, "/open/v1/meta", Some("wcr-dl")).await;
@@ -2032,6 +2534,23 @@ repository = "dayu-sec/wist-field-api"
         for path in body["openapi"]["paths"].as_object().unwrap().keys() {
             assert!(path.starts_with("/open/v1"), "{path}");
         }
+        // target 是配置里有限的 target 名集合，spec 里必须是枚举而不是自由字符串。
+        let parameters = body["openapi"]["paths"]
+            ["/open/v1/components/{component}/downloads"]["get"]["parameters"]
+            .as_array()
+            .expect("parameters");
+        let target = parameters
+            .iter()
+            .find(|parameter| parameter["name"] == "target")
+            .expect("target parameter");
+        assert_eq!(
+            target["schema"]["enum"],
+            json!(["txc-cn", "txc-hk", "ali-cn", "ali-hk", "aws-cn", "aws-hk"])
+        );
+        let description = target["description"].as_str().expect("description");
+        assert!(description.contains("txc-cn"), "{description}");
+        assert!(description.contains("腾讯云 · 大陆"), "{description}");
+        assert!(description.contains("example.invalid"), "{description}");
     }
 
     #[tokio::test]

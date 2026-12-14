@@ -103,12 +103,13 @@ WEB 会定期在浏览器里真实请求这些只看不写的接口：
   且必须带 `resources.components` 范围。两边返回同一份数据，只是稳定下载链接指向各自的面。
 
 ```text
-GET /open/v1/components/{component}/downloads?version=&expires=
+GET /open/v1/components/{component}/downloads?version=&target=
      → { component, version, expires_in,
          images:   [{ target, reference, state, digest }],
-         packages: [{ storage, key, file, size, sha256, state, download_path, url, expires_at }] }
+         packages: [{ storage, key, file, size, sha256, state, download_path, url, expires_at }],
+         recommended?: { target, image, packages } }   # 仅指定 target 时出现
 
-GET /open/v1/download/{component}/{version}/{file}?storage=&expires=
+GET /open/v1/download/{component}/{version}/{file}?storage=
      → 302 Location: <现签的 GET URL>
 ```
 
@@ -116,9 +117,12 @@ GET /open/v1/download/{component}/{version}/{file}?storage=&expires=
 `/api/downloads/{component}/{version}/{file}`。
 
 - `version` 省略：取账本里该组件最近一次 run，再退到 `hub_object` 的最新版本；都没有回 400 `version_required`。
+- `target` 是有限的“云 × 大区”目录（不按城市拆）：`txc-cn` / `txc-hk` / `ali-cn` / `ali-hk` / `aws-cn` / `aws-hk`。当前 hub 实际配置了哪些以 `[[targets]]` 为准；目录内但未配置回 404 `target_not_configured`，完全未知回 404 `target_not_found`。
+- `target` 省略：返回 `source` + 全部已配置 target（目录 / 发现用途）。指定 target（`[[targets]].name`）时只返回该目标的镜像，以及该目标 `[targets.storage]` 下的包。安装脚本应显式指定 target，不要把全量列表交给下载者自己挑。
+- `recommended`：指定 target 时出现，是该 target 的推荐地址投影 —— `image` 是唯一镜像地址；`packages` 可能多个（不同平台/文件），全部保留，由调用方按文件选择。`target` 省略时不出现该字段。
 - `images`：源镜像 + 各目标云 image reference（`registry/repository:version`），`state`/`digest` 来自该版本最近一次 run。
 - `packages`：`hub_object` 里 `ok` / `skipped` 的对象；`url` 是 COS / OSS 的**预签名 GET URL**，`download_path` 是稳定链接（每次访问重新签名）。
-- `expires` 默认 300s，夹在 30–3600s。
+- 预签名 URL 有效期由服务端固定为 300s（不接受客户端输入）；响应里的 `expires_in` / `expires_at` 是实际生效值。
 - 三个接口都要求令牌（见下面「管理面鉴权」）；预签名 `url` 本身在过期前可直接下载，不需要令牌。
 - 签名算法：COS v5、OSS V4；**OSS 预签名尚未在真实桶上验证**。
 
@@ -156,7 +160,7 @@ warp-hub-ctrl plan  --component wist-field-api --tag v0.8.0-alpha
 warp-hub-ctrl sync  --component wist-field-api --tag v0.8.0-alpha
 
 # 只推一个云
-warp-hub-ctrl sync  --component wist-field-api --tag v0.8.0-alpha --target tcr
+warp-hub-ctrl sync  --component wist-field-api --tag v0.8.0-alpha --target txc-cn
 
 # 最近记录
 warp-hub-ctrl status --limit 20
@@ -316,7 +320,7 @@ interval_secs = 60        # 低于 10 按 10 算
 tag_regex = "^v[0-9]"     # 可选；搜索式 regex
 latest_only = true        # 每个订阅项只搬 semver 最大的那个（含 alpha/beta）
 max_per_round = 5         # latest_only=false 时每轮最多搬几个
-# targets = ["tcr"]       # 可选；缺省全部分发
+# targets = ["txc-cn"]    # 可选；缺省全部分发
 stale_running_secs = 3600 # running 超过这个时间当崩溃遗留重跑
 ```
 
@@ -338,11 +342,11 @@ component = "wist-field-api"
 registry = "ghcr.io"
 repository = "dayu-sec/wist-field-api"
 releases = true
-storage = ["txc", "acr"]   # 选 target 的包存储；省略 = 全部 target 存储
+storage = ["txc-cn", "ali-cn"]   # 选 target 的包存储；省略 = 全部 target 存储
 
 # 腾讯云 target：镜像去 TCR，包落 COS
 [[targets]]
-name = "txc"
+name = "txc-cn"
 registry = "dy-sec.tencentcloudcr.com"
 namespace = "cloud"
 username = "${SEC_TCR_USERNAME}"
@@ -358,15 +362,15 @@ secret_key = "${SEC_TX_COS_SECRET_KEY}"
 
 # 阿里云 target：镜像去 ACR，包落 OSS
 # [[targets]]
-# name = "acr"
-# registry = "registry.cn-hongkong.aliyuncs.com"
+# name = "ali-cn"
+# registry = "cn-hangzhou.cr.aliyuncs.com"
 # namespace = "dayu"
 # username = "${SEC_ACR_USERNAME}"
 # password = "${SEC_ACR_PASSWORD}"
 #
 # [targets.storage]
 # kind = "oss"
-# region = "cn-hongkong"
+# region = "cn-hangzhou"
 # bucket = "warp-hub-artifacts"
 # prefix = "warp-hub"
 # secret_id = "${SEC_ALI_OSS_ACCESS_KEY_ID}"
