@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## [0.6.0-alpha] - 2026-12-15
+
+### 新增（后台同步与源删除）
+
+- 手动镜像 / Release 包同步改为后台异步任务：`POST /api/syncs` 与
+  `POST /api/sources/{component}/packages/sync` 立即返回 `202 + job`，通过
+  `GET /api/syncs/jobs/{id}` 查询状态与结果，长任务不再阻塞浏览器或反代。
+- 新增 `DELETE /api/sources/{component}?confirm=<component>`：校验确认名后删除源并写 tombstone，
+  重启后不会复活；只删除订阅配置，不删除已分发产物与历史账本。
+- 自检响应新增 `token_source`，明确区分页面填写的 API token 与当前登录令牌；补充有效 / 无效
+  token 与组件范围验证。
+
+### 变更
+
+- Release 包同步报告返回 `run_id`；后台任务状态保留近期 128 条并保留运行中任务。
+
 ## [0.5.0-alpha] - 2026-12-15
 
 ### 新增（源 / 目标配置与手动分发）
