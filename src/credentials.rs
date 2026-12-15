@@ -185,8 +185,8 @@ impl Caller {
 
     /// 开放面能看的组件。
     ///
-    /// **零信任默认拒绝**：没有 `resources.components` 的下载凭据一律不放行——
-    /// “不写范围＝全部”会让漏配直接变成过度授权。管理角色可越过范围。
+    /// 当前开放面只检查角色，不再按 `resources.components` 限制组件范围；
+    /// 保留该判定方法供后续按需启用。
     pub fn component_scope(&self, component: &str, admin_roles: &[String]) -> ComponentScope {
         if self.has_any_role(admin_roles) {
             return ComponentScope::Allowed;

@@ -39,7 +39,7 @@ token = "${SEC_WIST_HUB_ADMIN_TOKEN}"
 # ── 开放面（站点 / 安装脚本）──────────────────────────────────────────
 # 与管理面**分监听**：管理路由不会出现在这个口上，反之亦然。
 # 令牌**只来自 wist-cred**（同一块摘要表）；这里不配任何站点令牌。
-# 角色 `download` + `resources.components`（cred 签发时声明）决定能拿哪些组件；
+# 角色 `download` 决定能否使用开放面（当前不按 `resources.components` 限制组件范围）；
 # 没声明 components 的下载凭据一律 403（不做“不写 = 全部”）。
 # [open]
 # listen_addr = "0.0.0.0:19301"

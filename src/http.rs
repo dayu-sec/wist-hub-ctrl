@@ -3,8 +3,9 @@
 //! | 面 | 路由 | 谁用 | 认证 |
 //! |---|---|---|---|
 //! | 管理面 | `/api/*` | 控制台 | `wcr_…`（admin 角色）或 break-glass |
-//! | 开放面 | `/open/v1/*` | 站点 / 安装脚本 | `wcr_…`（`download` 角色 + `resources.components`）|
+//! | 开放面 | `/open/v1/*` | 站点 / 安装脚本 | `wcr_…`（`download` 角色）|
 //! | 元接口 | `/livez` | 编排探活 | 匿名，**只回 `{"status":"ok"}`** |
+//! | 机器可读契约 | `/api/openapi.json`、`/open/v1/openapi.json` | AI / 客户端生成 | 匿名 |
 //! | 内部面 | `/api/v1/internal/credentials` | wist-cred | mTLS（不在本路由） |
 //!
 //! 两条硬规则：
@@ -24,9 +25,9 @@ use chrono::{Duration, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::config::{OpenConfig, Source};
+use crate::config::{Config, OpenConfig, Source};
 use crate::config_store::{ConfigStore, SourceAddError};
-use crate::credentials::{Caller, ComponentScope, CredentialRuntime, VerifyError};
+use crate::credentials::{CredentialRuntime, VerifyError};
 use crate::github::Github;
 use crate::jobs::SyncJobs;
 use crate::ledger::Ledger;
@@ -49,7 +50,7 @@ pub fn router(state: AppState) -> axum::Router {
     admin_router(state)
 }
 
-/// 管理面：控制台专用。`/livez` 是唯一匿名路由（零信息量），其余全部要 admin。
+/// 管理面：控制台专用。除 `/livez`（零信息量）与 `/api/openapi.json`（公开接口契约）外全部要 admin。
 pub fn admin_router(state: AppState) -> axum::Router {
     let protected = axum::Router::new()
         .route("/healthz", get(healthz))
@@ -87,6 +88,7 @@ pub fn admin_router(state: AppState) -> axum::Router {
         ));
     axum::Router::new()
         .route("/livez", get(livez))
+        .route("/api/openapi.json", get(public_openapi))
         .merge(protected)
         .with_state(state)
 }
@@ -112,6 +114,8 @@ pub fn open_router(state: AppState) -> axum::Router {
         .route("/livez", get(livez))
         // 探活的 listener/路由项：匿名，只回服务名与版本（不泄露业务数据）。
         .route("/open/v1/version", get(open_version))
+        // 机器可读的接口契约：匿名，供 AI / 客户端生成阅读。
+        .route("/open/v1/openapi.json", get(public_openapi))
         .merge(protected)
         .with_state(state)
 }
@@ -151,7 +155,7 @@ async fn require_admin(
 }
 
 /// 开放面中间件：只认 **cred 签发的**凭据（break-glass 不接受），并按角色判面。
-async fn require_open(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
+async fn require_open(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let config = state.config.current();
     let Some(open) = config.open.as_ref() else {
         return server_error("open_unavailable", "open surface is not configured");
@@ -194,34 +198,7 @@ async fn require_open(State(state): State<AppState>, mut request: Request, next:
             "credential is valid but does not grant access to the open surface",
         );
     }
-    request.extensions_mut().insert(caller);
     next.run(request).await
-}
-
-/// 开放面的组件范围检查：没声明范围→403，不在范围里→404（不区分“不存在”与“无权”）。
-fn component_scope_error(state: &AppState, caller: &Caller, component: &str) -> Option<Response> {
-    let config = state.config.current();
-    let admin_roles = config
-        .credentials
-        .as_ref()
-        .map(|credentials| credentials.required_roles.clone())
-        .unwrap_or_default();
-    match caller.component_scope(component, &admin_roles) {
-        ComponentScope::Allowed => None,
-        ComponentScope::ScopeRequired => Some(forbidden(
-            "component_scope_required",
-            "this credential must declare resources.components",
-        )),
-        ComponentScope::Denied => Some(not_found_component()),
-    }
-}
-
-fn not_found_component() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        Json(json!({"error": {"code": "component_not_found", "message": "no such component"}})),
-    )
-        .into_response()
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -1013,6 +990,32 @@ fn pick_channel_versions<T: Clone>(ordered: &[T], tag_of: impl Fn(&T) -> &str) -
         .collect()
 }
 
+/// 公开的 OpenAPI 3.1 文档：无鉴权，供 AI / 客户端生成器阅读（内容与页面上展示的一致）。
+async fn public_openapi(State(state): State<AppState>) -> Response {
+    let config = state.config.current();
+    Json(openapi_document(&config)).into_response()
+}
+
+fn openapi_document(config: &Config) -> Value {
+    let open = config.open.as_ref();
+    let base_url = open.and_then(|open| open.base_url());
+    // 契约层目录是全集（云 × 大区）；当前部署配置的 target 追加到枚举里。
+    let mut targets: Vec<crate::openapi::TargetOption> = crate::targets::TARGET_CATALOG
+        .iter()
+        .map(|profile| crate::openapi::TargetOption {
+            name: profile.id.to_string(),
+        })
+        .collect();
+    for target in &config.targets {
+        if !targets.iter().any(|item| item.name == target.name) {
+            targets.push(crate::openapi::TargetOption {
+                name: target.name.clone(),
+            });
+        }
+    }
+    crate::openapi::open_surface(env!("CARGO_PKG_VERSION"), base_url.as_deref(), &targets)
+}
+
 /// 开放面的自述：只列开放接口，**不提管理接口**。
 async fn open_meta(State(state): State<AppState>) -> Response {
     let config = state.config.current();
@@ -1024,7 +1027,7 @@ async fn open_meta(State(state): State<AppState>) -> Response {
             "scheme": "bearer",
             "issuer": "wist-cred",
             "required_roles": open.map(|open| open.required_roles.clone()).unwrap_or_default(),
-            "component_scope": "resources.components (required for download credentials)",
+            "component_scope": "unrestricted (role check only)",
         },
         "endpoints": [
             {
@@ -1035,7 +1038,7 @@ async fn open_meta(State(state): State<AppState>) -> Response {
             {
                 "method": "GET",
                 "path": "/open/v1/components/{component}/downloads",
-                "summary": "镜像引用 + Release 包签名 URL（按 credential 范围；可按 target 选云/地域）",
+                "summary": "镜像引用 + Release 包签名 URL（可按 target 选云/地域）",
             },
             {
                 "method": "GET",
@@ -1309,16 +1312,12 @@ async fn component_downloads(
     component_downloads_response(state, component, query, Surface::Admin).await
 }
 
-/// 开放面的同一份数据：先过组件范围，再走共用实现。
+/// 开放面的同一份数据：只检查角色（由 `require_open` 中间件完成），不限制组件范围。
 async fn open_component_downloads(
     State(state): State<AppState>,
     Path(component): Path<String>,
     Query(query): Query<DownloadsQuery>,
-    Extension(caller): Extension<Caller>,
 ) -> Response {
-    if let Some(response) = component_scope_error(&state, &caller, &component) {
-        return response;
-    }
     component_downloads_response(state, component, query, Surface::Open).await
 }
 
@@ -1527,11 +1526,7 @@ async fn open_download_redirect(
     State(state): State<AppState>,
     Path((component, version, file)): Path<(String, String, String)>,
     Query(query): Query<RedirectQuery>,
-    Extension(caller): Extension<Caller>,
 ) -> Response {
-    if let Some(response) = component_scope_error(&state, &caller, &component) {
-        return response;
-    }
     download_redirect_response(state, component, version, file, query).await
 }
 
@@ -1987,22 +1982,7 @@ async fn api_status(State(state): State<AppState>) -> Response {
     let open = config.open.as_ref();
     let checked_at_ms = now_ms();
     let base_url = open.and_then(|open| open.base_url());
-    // 契约层目录是全集（云 × 大区）；当前部署配置的 target 追加到枚举里。
-    let mut targets: Vec<crate::openapi::TargetOption> = crate::targets::TARGET_CATALOG
-        .iter()
-        .map(|profile| crate::openapi::TargetOption {
-            name: profile.id.to_string(),
-        })
-        .collect();
-    for target in &config.targets {
-        if !targets.iter().any(|item| item.name == target.name) {
-            targets.push(crate::openapi::TargetOption {
-                name: target.name.clone(),
-            });
-        }
-    }
-    let openapi =
-        crate::openapi::open_surface(env!("CARGO_PKG_VERSION"), base_url.as_deref(), &targets);
+    let openapi = openapi_document(&config);
     // listener 只有在 cred 就位时才启动；没 cred 仍返回基址与 spec（页面要显示真实地址）。
     let enabled = open.is_some() && state.credentials.is_some();
     let interfaces = match open {
@@ -2899,26 +2879,18 @@ namespace = "cloud"
     }
 
     #[tokio::test]
-    async fn open_downloads_are_scoped_by_credential_resources() {
-        let app = open_app("wcr-dl", &["download"], Some(&["wist-field-api"])).await;
+    async fn open_downloads_only_check_the_role_not_component_resources() {
+        // 即使凭据声明了不包含该组件的 resources.components，也只按角色放行。
+        let scoped_other = open_app("wcr-other", &["download"], Some(&["other-component"])).await;
         let (status, body) = get(
-            &app,
+            &scoped_other,
             "/open/v1/components/wist-field-api/downloads?version=v1.0.0",
-            Some("wcr-dl"),
+            Some("wcr-other"),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
-        // 声明了范围但不包含这个组件 → 404（不区分“不存在”与“无权”）。
-        let (status, body) = get(
-            &app,
-            "/open/v1/components/wist-field-web/downloads?version=v1.0.0",
-            Some("wcr-dl"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-
-        // 没声明 resources.components → 403（签发疏漏，不是“全部可见”）。
+        // 没声明 resources.components 的下载凭据同样可用。
         let unscoped = open_app("wcr-unscoped", &["download"], None).await;
         let (status, body) = get(
             &unscoped,
@@ -2926,8 +2898,32 @@ namespace = "cloud"
             Some("wcr-unscoped"),
         )
         .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // 角色不够仍然拒绝；开放面不接受 read 角色。
+        let read = open_app("wcr-read", &["read"], None).await;
+        let (status, body) = get(
+            &read,
+            "/open/v1/components/wist-field-api/downloads?version=v1.0.0",
+            Some("wcr-read"),
+        )
+        .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["error"]["code"], "component_scope_required");
+        assert_eq!(body["error"]["code"], "open_role_required");
+
+        // 稳定下载入口也不再返回组件范围错误（这里只走到对象不存在）。
+        let (status, body) = get(
+            &unscoped,
+            "/open/v1/download/wist-field-api/v1.0.0/a.tar.gz",
+            Some("wcr-unscoped"),
+        )
+        .await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_ne!(
+            body["error"]["code"],
+            json!("component_scope_required"),
+            "{body}"
+        );
     }
 
     #[tokio::test]
@@ -3309,6 +3305,32 @@ namespace = "cloud"
     }
 
     #[tokio::test]
+    async fn openapi_documents_are_public_on_both_surfaces() {
+        // 管理面同源入口（控制台所在端口）：匿名可读机器可读契约。
+        let admin = admin_app("openapi-public", "wcr-admin", &["admin"]).await;
+        let (status, body) = get(&admin, "/api/openapi.json", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["openapi"], "3.1.0");
+        assert!(body["paths"]["/open/v1/components/{component}/downloads"].is_object());
+        assert!(body["paths"]["/open/v1/openapi.json"].is_object());
+        // 其他管理面接口仍然要求令牌。
+        let (status, _) = get(&admin, "/api/targets", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // 开放面同样匿名可读，且不需要 download 角色令牌。
+        let open = open_app("wcr-dl", &["download"], None).await;
+        let (status, body) = get(&open, "/open/v1/openapi.json", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["paths"]["/open/v1/openapi.json"]["get"]["security"],
+            json!([])
+        );
+        // 受保护接口仍要求令牌。
+        let (status, _) = get(&open, "/open/v1/meta", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn open_meta_lists_only_the_open_surface() {
         let app = open_app("wcr-dl", &["download"], Some(&["wist-field-api"])).await;
         let (status, body) = get(&app, "/open/v1/meta", Some("wcr-dl")).await;
@@ -3341,6 +3363,7 @@ namespace = "cloud"
                 "/open/v1/download/{component}/{version}/{file}".to_string(),
             ),
             ("GET".to_string(), "/open/v1/meta".to_string()),
+            ("GET".to_string(), "/open/v1/openapi.json".to_string()),
             ("GET".to_string(), "/open/v1/version".to_string()),
         ];
         expected.sort();

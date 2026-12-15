@@ -272,7 +272,9 @@ GET  /api/components/{component}/downloads?version=&target=
 GET  /api/downloads/{component}/{version}/{file}?storage=   # 302 现签 URL
 POST /api/syncs/{id}/retry {targets?}
 
-# HTTP：开放面（站点 / 安装脚本，download 角色 + resources.components）
+# HTTP：开放面（站点 / 安装脚本，download 角色）
+GET  /open/v1/openapi.json                                     # 公开 OpenAPI（无令牌）
+GET  /api/openapi.json                                        # 控制台同源公开 OpenAPI（无令牌）
 GET  /open/v1/meta
 GET  /open/v1/components/{component}/downloads?version=&target=
 GET  /open/v1/download/{component}/{version}/{file}?storage=   # 302 现签 URL
@@ -314,8 +316,8 @@ GET  /open/v1/download/{component}/{version}/{file}?storage=   # 302 现签 URL
 - 管理面鉴权：cred 令牌（`wcr_…`，`admin` 角色）或 break-glass；**不允许无鉴权**。
   实现口径：`[credentials] file = <cred.toml>`（cred 通过 mTLS 推摘要，ctrl 只存 sha256）；
   未带 token → 401，token 无效 / 过期 / 撤销 → 401，角色不够 → **403**；
-- 开放面鉴权：同一份 `[credentials]`，角色 `download` + `resources.components`；
-  没声明范围 → 403，不在范围 → 404。break-glass **不接受**在开放面。
+- 开放面鉴权：同一份 `[credentials]`，只检查角色 `download`（当前不按 `resources.components`
+  限制组件范围）。break-glass **不接受**在开放面。
 - 只搬不执行：服务不跑镜像、不执行仓里的任何脚本；不解析 Dockerfile。
 - 凭据最小权限：每个目标一条只对该 namespace 有 push 的凭据。
 - 审计：谁在什么时候把哪个版本推到哪个目标（`sync_run.actor`）。

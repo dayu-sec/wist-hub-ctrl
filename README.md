@@ -100,8 +100,11 @@ WEB 会定期在浏览器里真实请求这些只看不写的接口：
 两个面都说这件事，但受众不同：
 
 - **管理面**（`/api/components...`）：控制台展示，令牌是 admin；
-- **开放面**（`/open/v1/...`）：站点 / 安装脚本用，令牌是 cred 签发的 `download` 角色，
-  且必须带 `resources.components` 范围。两边返回同一份数据，只是稳定下载链接指向各自的面。
+- **开放面**（`/open/v1/...`）：站点 / 安装脚本用，令牌是 cred 签发的 `download` 角色
+  （当前只检查角色，不按 `resources.components` 限制组件范围）。两边返回同一份数据，
+  只是稳定下载链接指向各自的面。
+- **公开接口契约**：`GET /api/openapi.json`（控制台同源）与 `GET /open/v1/openapi.json`（开放面）
+  无需令牌，返回与「接口清单」页一致的 OpenAPI 3.1 JSON，供 AI / 客户端生成器阅读。
 
 ```text
 GET /open/v1/components/{component}/downloads?version=&target=
@@ -264,7 +267,7 @@ max_ttl_by_role = { admin = 86400, download = 2592000 }
 # 开放面：站点 / 安装脚本。令牌同样来自 cred，这里不存任何令牌。
 [open]
 listen_addr = "0.0.0.0:19301"
-# 凭据必须带 download 角色，且 resources.components 非空（没声明范围 = 403，不是“全部”）。
+# 凭据必须带 download 角色（当前只检查角色，不按 resources.components 限制组件范围）。
 required_roles = ["download"]
 # 管理角色也能用开放面（控制台展示下载地址需要）。
 allow_admin = true
@@ -288,8 +291,6 @@ curl -fsSLk 'https://cred.example.com:4444/enroll/wot_…/join.sh' \
 - `[server] token` 降级为 **break-glass**：只在**管理面**可用（命中打 `warn`），开放面不接受。
 - 状态语义：没带 token → 401 `missing_token`；token 不认识 / 过期 / 撤销 → 401 `invalid_token`；
   认证通过但角色不够 → **403**（`admin_role_required` / `open_role_required`）；
-  开放面凭据没声明 `resources.components` → **403** `component_scope_required`；
-  不在授权范围的组件 → **404**（不区分“不存在”与“无权”）；
   摘要表读不了 → 500。
 - `/healthz` 的 `credentials` 字段（`enabled` / `audience` / `registered`）用来确认推送是否真到了；
   `registered = 0` 先查 cred 侧的对端登记与收数地址。

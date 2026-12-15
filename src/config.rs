@@ -130,7 +130,7 @@ fn default_admin_roles() -> Vec<String> {
 ///   · 开放面单独绑定，对外发布；两边的路由在对方监听上直接 404。
 ///
 /// 凭据**只来自 wist-cred**（同一块摘要表），这里不存任何站点令牌：
-/// 角色决定哪个面可用，`resources.components` 决定能拿哪些组件。
+/// 角色决定哪个面可用（当前不按 `resources.components` 限制组件范围）。
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenConfig {

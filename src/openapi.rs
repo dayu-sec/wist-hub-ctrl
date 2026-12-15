@@ -58,7 +58,7 @@ pub fn open_surface(version: &str, base_url: Option<&str>, targets: &[TargetOpti
             "title": "wist-hub open API",
             "version": version,
             "description": "制品 / 镜像分发控制面的**开放面**：站点与安装脚本用。\
-                令牌由 wist-cred 签发（角色 download），且必须声明 resources.components。",
+                令牌由 wist-cred 签发，只检查角色（download）。",
         },
         "servers": [{ "url": server }],
         "security": [{ "bearer": [] }],
@@ -70,6 +70,16 @@ pub fn open_surface(version: &str, base_url: Option<&str>, targets: &[TargetOpti
                     "security": [],
                     "responses": {
                         "200": { "description": "服务名 / 版本 / 面名" }
+                    }
+                }
+            },
+            "/open/v1/openapi.json": {
+                "get": {
+                    "summary": "开放面 OpenAPI 文档（匿名）",
+                    "description": "机器可读的接口契约；无需令牌，供 AI / 客户端生成阅读。",
+                    "security": [],
+                    "responses": {
+                        "200": { "description": "OpenAPI 3.1 文档" }
                     }
                 }
             },
@@ -87,7 +97,7 @@ pub fn open_surface(version: &str, base_url: Option<&str>, targets: &[TargetOpti
             "/open/v1/components/{component}/downloads": {
                 "get": {
                     "summary": "组件下载地址（可按 target 选云 / 地域）",
-                    "description": "镜像引用 + Release 包预签名 URL；按凭据 resources.components 过滤。",
+                    "description": "镜像引用 + Release 包预签名 URL。",
                     "parameters": downloads_parameters,
                     "responses": {
                         "200": { "description": "下载地址；签名 URL 300s 过期" },
@@ -132,7 +142,7 @@ pub fn open_surface(version: &str, base_url: Option<&str>, targets: &[TargetOpti
                     "responses": {
                         "302": { "description": "Location: 现签的 GET URL" },
                         "401": { "description": "缺少 / 无效令牌" },
-                        "403": { "description": "缺少角色，或凭据没有声明 resources.components" },
+                        "403": { "description": "缺少角色" },
                         "404": { "description": "对象不存在，或组件不在授权范围" }
                     }
                 }
