@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.8.0-alpha] - 2026-12-15
+
+### 变更（开放面鉴权与公开契约）
+
+- 开放面只检查角色，不再按 `resources.components` 限制组件范围。
+- 新增匿名可读的 OpenAPI 3.1 契约：`GET /api/openapi.json` 与 `GET /open/v1/openapi.json`，
+  供 AI / 客户端生成器阅读。
+
 ## [0.7.0-alpha] - 2026-12-15
 
 ### 变更
