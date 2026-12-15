@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## [0.5.0-alpha] - 2026-12-15
+
+### 新增（源 / 目标配置与手动分发）
+
+- `[[sources]]` / `[[targets]]` 拆分到 `wist-hub-ctrl.d/sources.toml` 与 `targets.toml` 现场数据文件：
+  升级 / localize 不覆盖，首次只生成种子；`<component>.toml` 继续承载 Web 运行期修改。
+- 源支持 `images = false`（纯 Release 包项目），并支持修改仓库、镜像 / Release 开关、凭据、存储
+  与重命名（旧名字写 tombstone，重启后不会复活）。
+- 新增手动同步接口：`POST /api/syncs`（镜像）与 `POST /api/sources/{component}/packages/sync`
+  （Release 包）；Release 包同步写入账本（run / target / blob），与镜像分发通过 `source_ref` 区分。
+- 对象存储支持 `push_endpoint` / `down_endpoint`（固定 https，自动推导 COS / OSS / S3 桶、地域与
+  前缀），可分别配置写入与开放下载地址；新增 S3 兼容端点支持与独立 `down_registry`。
+- 下载接口返回的镜像 tag / Release 按 alpha / beta / stable 通道挑选最近 3 个版本；OpenAPI 文档
+  精简，移除冗长的 target 落点提示。
+
+### 变更（轮询与账本）
+
+- 纯 Release 包源（或镜像探测失败且开启 `releases`）直接轮询 GitHub Releases 并同步包；
+  同 digest 且上次成功时不重复写 run。
+- 修复源 JSON 的重复 `images` 字段；`sources` / `targets` 保留为覆盖层文件名，禁止用作组件名。
+
 ## [0.4.0-alpha] - 2026-12-14
 
 ### 变更（套件更名为 wist-hub）
