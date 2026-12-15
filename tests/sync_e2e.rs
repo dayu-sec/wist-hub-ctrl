@@ -575,7 +575,11 @@ async fn an_existing_tag_with_another_digest_needs_force() {
     target.tag("v1", &other_digest);
 
     let report = sync::run(&config, &ledger, request()).await.expect("run");
-    assert_eq!(report.targets[0].state, "failed");
+    assert_eq!(report.targets[0].state, "skipped");
+    assert_eq!(
+        report.targets[0].target_digest.as_deref(),
+        Some(other_digest.as_str())
+    );
     assert!(
         report.targets[0]
             .note
@@ -584,6 +588,13 @@ async fn an_existing_tag_with_another_digest_needs_force() {
             .contains("already exists"),
         "{report:?}"
     );
+    assert!(report.all_ok(), "{report:?}");
+    let run = ledger
+        .latest("demo", "v1")
+        .await
+        .expect("latest")
+        .expect("run");
+    assert_eq!(run.state, "ok");
     assert_eq!(
         target.tag_digest("v1").as_deref(),
         Some(other_digest.as_str())
@@ -963,6 +974,77 @@ async fn manual_sync_runs_in_the_background_and_exposes_a_job() {
         .await
         .expect("response");
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn manual_sync_reports_a_failed_job_when_the_source_tag_is_missing() {
+    enable_fast_retry();
+    let (source_url, _source) = spawn().await;
+    let (target_url, _target) = spawn().await;
+    let config = config_for(&source_url, &target_url);
+    let ledger = Arc::new(MemoryLedger::new());
+    let app = wist_hub_ctrl::http::router(wist_hub_ctrl::http::AppState {
+        config: Arc::new(ConfigStore::in_memory(config)),
+        ledger: ledger.clone(),
+        credentials: None,
+        jobs: Arc::new(wist_hub_ctrl::jobs::SyncJobs::new()),
+    });
+
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/syncs")
+                .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(r#"{"component":"demo","tag":"v9"}"#))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let mut job: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(job["state"], "running");
+    let job_id = job["id"].as_u64().expect("job id");
+
+    for _ in 0..200 {
+        if job["state"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/syncs/jobs/{job_id}"))
+                    .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        job = serde_json::from_slice(&body).expect("json");
+    }
+    assert_eq!(job["state"], "failed", "{job}");
+    assert_eq!(job["kind"], "image");
+    assert!(
+        job["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("tag v9 not found")),
+        "{job}"
+    );
+    assert!(job["result"].is_null(), "{job}");
+    assert!(job["run_id"].is_null(), "{job}");
+    let runs = ledger.recent(10).await.expect("recent runs");
+    assert!(runs.is_empty(), "{runs:?}");
 }
 
 #[tokio::test]

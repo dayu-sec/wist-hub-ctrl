@@ -144,6 +144,18 @@ mod tests {
         assert_eq!(done.error.as_deref(), Some("github 404"));
         assert!(done.result.is_none());
         assert!(jobs.get(999_999).is_none());
+
+        // 包同步没有写入账本（无 release / 同 digest 去重）时结果没有 run_id。
+        let no_run = jobs.start("package", "demo", "v3");
+        jobs.finish(no_run.id, Ok(json!({"uploaded": 0})));
+        let done = jobs.get(no_run.id).expect("job");
+        assert_eq!(done.state, "ok");
+        assert_eq!(done.run_id, None);
+        assert_eq!(done.result.expect("result")["uploaded"], 0);
+
+        // 对已不存在的 job 收尾是 no-op，不会凭空创建记录。
+        jobs.finish(999_999, Ok(json!({"run_id": 1})));
+        assert!(jobs.get(999_999).is_none());
     }
 
     #[test]

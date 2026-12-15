@@ -420,6 +420,9 @@ async fn sync_target(
         return report;
     }
     if existing.is_some() && !force {
+        // 默认不覆盖目标已有 tag：这是保护性跳过，不是失败；需要覆盖时显式 --force。
+        report.state = ledger::SKIPPED.to_string();
+        report.target_digest = existing;
         report.note = Some(format!(
             "tag {tag} already exists with a different digest (use --force to overwrite)"
         ));

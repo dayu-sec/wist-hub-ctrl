@@ -2492,6 +2492,62 @@ namespace = "cloud"
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _) = get(&app, "/api/syncs/jobs/1", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn manual_sync_rejects_blank_requests_and_package_only_sources() {
+        let config = Config::parse_with(
+            r#"
+[server]
+token = "test-token"
+
+[[sources]]
+component = "tools"
+repository = "dayu-sec/tools"
+images = false
+
+[[targets]]
+name = "txc-cn"
+registry = "example.invalid"
+namespace = "cloud"
+"#,
+            &EnvDict::new(),
+        )
+        .expect("config");
+        let app = app_with(config, None);
+
+        let (status, body) = post_json(
+            &app,
+            "/api/syncs",
+            Some("test-token"),
+            json!({"component": " ", "tag": "v1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_sync_request");
+
+        let (status, body) = post_json(
+            &app,
+            "/api/syncs",
+            Some("test-token"),
+            json!({"component": "tools", "tag": "v1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "source_has_no_images");
+
+        let (status, body) = post_json(
+            &app,
+            "/api/sources/tools/packages/sync",
+            Some("test-token"),
+            json!({"tag": "   "}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_sync_request");
     }
 
     fn update_source_config() -> Config {
@@ -2619,6 +2675,18 @@ namespace = "cloud"
     #[tokio::test]
     async fn deleting_a_source_requires_the_exact_name_confirmation() {
         let app = app_with(update_source_config(), None);
+        let (status, _) = delete(&app, "/api/sources/custom?confirm=custom", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body) = delete(
+            &app,
+            "/api/sources/missing?confirm=missing",
+            Some("test-token"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "source_not_found");
+
         let (status, body) = delete(&app, "/api/sources/custom", Some("test-token")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"]["code"], "confirmation_required");
@@ -2646,6 +2714,26 @@ namespace = "cloud"
                 .expect("sources")
                 .iter()
                 .all(|source| source["component"] != "custom"),
+            "{body}"
+        );
+
+        // 删除只影响这一个源：其余源与 target 列表保持不变。
+        let (status, body) = get(&app, "/api/targets", Some("test-token")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let sources = body["sources"].as_array().expect("sources");
+        assert!(
+            sources
+                .iter()
+                .any(|source| source["component"] == "wist-agent"),
+            "{body}"
+        );
+        assert!(
+            sources.iter().all(|source| source["component"] != "custom"),
+            "{body}"
+        );
+        assert_eq!(
+            body["targets"].as_array().expect("targets").len(),
+            1,
             "{body}"
         );
 
@@ -3456,6 +3544,34 @@ repository = "dayu-sec/wist-field-api"
             .find(|row| row["id"] == "baseline")
             .expect("baseline row");
         assert_eq!(baseline["ok"], true, "{baseline}");
+
+        // 只填空白等于没填：回退到当前登录令牌，不把空白当 provided。
+        let (status, body) = post_json(
+            &admin,
+            "/api/api-self-check",
+            Some("wcr-admin"),
+            json!({"token": "   "}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["token_source"], "login");
+        let results = body["results"].as_array().expect("results");
+        let ok = results
+            .iter()
+            .filter(|row| row["ok"] == json!(true))
+            .count();
+        assert_eq!(ok, results.len(), "{results:?}");
+
+        // 形状不合法的 token 直接被拒（不发起回环调用）。
+        let (status, body) = post_json(
+            &admin,
+            "/api/api-self-check",
+            Some("wcr-admin"),
+            json!({"token": "has space"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_token_shape");
 
         open_app_handle.abort();
     }

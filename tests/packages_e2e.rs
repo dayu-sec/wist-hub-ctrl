@@ -588,6 +588,100 @@ async fn manual_package_sync_runs_in_the_background_and_exposes_a_job() {
     );
 }
 
+async fn post_package_sync_job(app: &axum::Router, body: &str) -> Value {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sources/demo/packages/sync")
+                .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let job: Value = serde_json::from_slice(&bytes).expect("json");
+    let job_id = job["id"].as_u64().expect("job id");
+    let mut job = job;
+    for _ in 0..200 {
+        if job["state"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/syncs/jobs/{job_id}"))
+                    .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        job = serde_json::from_slice(&bytes).expect("json");
+    }
+    job
+}
+
+#[tokio::test]
+async fn manual_package_sync_job_reports_failed_when_storage_is_unknown() {
+    let (github_url, github) = spawn_github().await;
+    let (cos_url, cos) = spawn_cos().await;
+    github.set_release("v1.2.3", vec![(1, "agent.tar.gz", b"payload")]);
+    let config = config_for(&github_url, &cos_url);
+    let app = wist_hub_ctrl::http::router(wist_hub_ctrl::http::AppState {
+        config: Arc::new(ConfigStore::in_memory(config)),
+        ledger: Arc::new(MemoryLedger::new()),
+        credentials: None,
+        jobs: Arc::new(SyncJobs::new()),
+    });
+
+    let job = post_package_sync_job(&app, r#"{"tag":"v1.2.3","storage":["missing"]}"#).await;
+    assert_eq!(job["state"], "failed", "{job}");
+    assert_eq!(job["kind"], "package");
+    assert!(
+        job["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("unknown storage missing")),
+        "{job}"
+    );
+    assert!(job["result"].is_null(), "{job}");
+    assert!(job["run_id"].is_null(), "{job}");
+    assert_eq!(cos.puts(), 0);
+}
+
+#[tokio::test]
+async fn manual_package_sync_job_is_ok_without_run_id_when_release_is_missing() {
+    let (github_url, _github) = spawn_github().await;
+    let (cos_url, cos) = spawn_cos().await;
+    let config = config_for(&github_url, &cos_url);
+    let app = wist_hub_ctrl::http::router(wist_hub_ctrl::http::AppState {
+        config: Arc::new(ConfigStore::in_memory(config)),
+        ledger: Arc::new(MemoryLedger::new()),
+        credentials: None,
+        jobs: Arc::new(SyncJobs::new()),
+    });
+
+    let job = post_package_sync_job(&app, r#"{"tag":"v9"}"#).await;
+    assert_eq!(job["state"], "ok", "{job}");
+    assert!(job["run_id"].is_null(), "{job}");
+    assert!(job["result"]["release_tag"].is_null(), "{job}");
+    assert_eq!(job["result"]["uploaded"], 0);
+    assert!(job["result"]["run_id"].is_null(), "{job}");
+    assert_eq!(cos.puts(), 0);
+}
+
 #[tokio::test]
 async fn a_missing_release_is_a_no_op() {
     let (github_url, _github) = spawn_github().await;
@@ -600,6 +694,7 @@ async fn a_missing_release_is_a_no_op() {
         .await
         .expect("sync");
     assert!(report.release_tag.is_none(), "{report:?}");
+    assert!(report.run_id.is_none(), "{report:?}");
     assert_eq!(report.assets_total, 0);
     assert_eq!(cos.puts(), 0);
 }

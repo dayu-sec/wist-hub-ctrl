@@ -517,6 +517,81 @@ namespace = "cloud"
     }
 
     #[test]
+    fn a_removed_runtime_source_stays_hidden_after_reload_and_can_be_added_again() {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-hub-store-remove-runtime-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let config_path = dir.join("wist-hub-ctrl.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[server]
+token = "test-token"
+
+[[sources]]
+component = "existing"
+registry = "ghcr.io"
+repository = "dayu-sec/existing"
+
+[[targets]]
+name = "tcr"
+registry = "example.invalid"
+namespace = "cloud"
+"#,
+        )
+        .expect("write config");
+
+        let store = ConfigStore::new(config_path.clone(), base_config());
+        store.add_source(source("added")).expect("add source");
+        store.remove_source("added").expect("remove runtime source");
+        assert!(store.current().source("added").is_none());
+        assert!(store.current().source("existing").is_some());
+
+        // 删除覆盖层里新增的源会覆盖掉同名的 `[[sources]]` 文件，重启后不会再冒出来。
+        let reloaded = Config::load(&config_path).expect("reload config");
+        assert!(reloaded.source("added").is_none());
+        assert!(reloaded.source("existing").is_some());
+
+        // 重新添加同名源时覆盖 tombstone，重启后恢复可见。
+        let mut readded = source("added");
+        readded.repository = "dayu-sec/added-v2".to_string();
+        store.add_source(readded).expect("re-add source");
+        let reloaded = Config::load(&config_path).expect("reload config");
+        let added = reloaded.source("added").expect("re-added source");
+        assert_eq!(added.repository, "dayu-sec/added-v2");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn removing_an_unknown_or_unsafe_source_is_rejected() {
+        let store = ConfigStore::in_memory(base_config());
+        let err = store
+            .remove_source("missing")
+            .expect_err("unknown component");
+        assert!(matches!(err, SourceAddError::NotFound(_)), "{err}");
+
+        for unsafe_name in ["../escape", "sources", "with/slash"] {
+            let err = store
+                .remove_source(unsafe_name)
+                .expect_err("unsafe component name");
+            assert!(matches!(err, SourceAddError::Invalid(_)), "{err}");
+        }
+
+        store.remove_source("existing").expect("remove existing");
+        let err = store
+            .remove_source("existing")
+            .expect_err("already removed");
+        assert!(matches!(err, SourceAddError::NotFound(_)), "{err}");
+    }
+
+    #[test]
     fn duplicate_and_unsafe_components_are_rejected() {
         let store = ConfigStore::in_memory(base_config());
         let err = store.add_source(source("existing")).expect_err("duplicate");
