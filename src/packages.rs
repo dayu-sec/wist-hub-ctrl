@@ -19,6 +19,8 @@ use crate::store::ObjectStore;
 pub struct PackageReport {
     pub component: String,
     pub version: String,
+    /// 写入账本的 run id；同 digest 去重或空操作时为 `None`。
+    pub run_id: Option<i64>,
     /// GitHub 上确实存在同名 Release 时才有值。
     pub release_tag: Option<String>,
     pub assets_total: usize,
@@ -116,6 +118,7 @@ pub async fn sync_tag_with_actor(
     } else {
         None
     };
+    report.run_id = run_id;
     let total_bytes: u64 = assets.iter().map(|asset| asset.size).sum();
     let mut any_failed = false;
     let mut global_error: Option<String> = None;

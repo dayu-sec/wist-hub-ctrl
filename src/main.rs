@@ -246,6 +246,8 @@ async fn serve(store: Arc<ConfigStore>, ledger: Arc<dyn Ledger>) -> anyhow::Resu
         config: store,
         ledger,
         credentials,
+
+        jobs: Arc::new(wist_hub_ctrl::jobs::SyncJobs::new()),
     };
 
     let admin_app = wist_hub_ctrl::http::admin_router(state.clone());

@@ -28,6 +28,7 @@ use crate::config::{OpenConfig, Source};
 use crate::config_store::{ConfigStore, SourceAddError};
 use crate::credentials::{Caller, ComponentScope, CredentialRuntime, VerifyError};
 use crate::github::Github;
+use crate::jobs::SyncJobs;
 use crate::ledger::Ledger;
 use crate::poller::rank_tags;
 use crate::store::ObjectStore;
@@ -40,6 +41,8 @@ pub struct AppState {
     pub ledger: Arc<dyn Ledger>,
     /// `[credentials]` 启用的 wist-cred 验证方；`None` = 只用 `[server] token`。
     pub credentials: Option<Arc<CredentialRuntime>>,
+    /// 手动同步的后台任务状态（仅进程内）。
+    pub jobs: Arc<SyncJobs>,
 }
 
 pub fn router(state: AppState) -> axum::Router {
@@ -52,6 +55,7 @@ pub fn admin_router(state: AppState) -> axum::Router {
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
         .route("/api/syncs", get(list_syncs).post(manual_sync))
+        .route("/api/syncs/jobs/{id}", get(get_sync_job))
         .route("/api/syncs/{id}", get(get_sync))
         .route(
             "/api/sources/{component}/packages/sync",
@@ -59,7 +63,10 @@ pub fn admin_router(state: AppState) -> axum::Router {
         )
         .route("/api/targets", get(list_targets))
         .route("/api/sources", post(add_source))
-        .route("/api/sources/{component}", put(update_source))
+        .route(
+            "/api/sources/{component}",
+            put(update_source).delete(delete_source),
+        )
         .route("/api/sources/{component}/artifacts", get(source_artifacts))
         .route("/api/components", get(list_components))
         .route("/api/storages", get(list_storages))
@@ -283,6 +290,8 @@ struct ManualSyncRequest {
 }
 
 /// 手动触发一次镜像分发（控制台“手动同步”按钮）。
+///
+/// 立即返回 202 + job；真正同步在后台任务里执行，前端轮询 `/api/syncs/jobs/{id}`。
 async fn manual_sync(
     State(state): State<AppState>,
     Json(body): Json<ManualSyncRequest>,
@@ -292,6 +301,14 @@ async fn manual_sync(
     let tag = body.tag.trim();
     if component.is_empty() || tag.is_empty() {
         return bad_request("invalid_sync_request", "component and tag are required");
+    }
+    if let Some(source) = config.source(component)
+        && !source.images
+    {
+        return bad_request(
+            "source_has_no_images",
+            "source is configured with images = false",
+        );
     }
     if config.source(component).is_none() {
         return (
@@ -318,10 +335,29 @@ async fn manual_sync(
         dry_run: false,
         actor: "web".to_string(),
     };
-    match sync::run(&config, state.ledger.as_ref(), request).await {
-        Ok(report) => Json(json!(report)).into_response(),
-        Err(err) => bad_request("sync_failed", &err.to_string()),
-    }
+    let job = state.jobs.start("image", component, tag);
+    let job_id = job.id;
+    let jobs = state.jobs.clone();
+    let ledger = state.ledger.clone();
+    let config_for_task = config.clone();
+    let job_label = format!("{}:{}", job.component, job.tag);
+    tokio::spawn(async move {
+        let outcome = match sync::run(config_for_task.as_ref(), ledger.as_ref(), request).await {
+            Ok(report) => {
+                log::info!(
+                    "manual image sync {job_label} finished run {:?}",
+                    report.run_id
+                );
+                serde_json::to_value(&report).map_err(|err| err.to_string())
+            }
+            Err(err) => {
+                log::warn!("manual image sync {job_label} failed: {err}");
+                Err(err.to_string())
+            }
+        };
+        jobs.finish(job_id, outcome);
+    });
+    (StatusCode::ACCEPTED, Json(job)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -332,6 +368,8 @@ struct ManualPackageSyncRequest {
 }
 
 /// 手动把某个 tag 的 Release 资产同步到对象存储（不依赖 poller / 源上的 releases 开关）。
+///
+/// 立即返回 202 + job；真正上传在后台任务里执行，前端轮询 `/api/syncs/jobs/{id}`。
 async fn manual_package_sync(
     State(state): State<AppState>,
     Path(component): Path<String>,
@@ -359,18 +397,53 @@ async fn manual_package_sync(
                 .collect::<Vec<_>>()
         })
         .filter(|names| !names.is_empty());
-    match crate::packages::sync_tag_with_actor(
-        &config,
-        state.ledger.as_ref(),
-        source,
-        tag,
-        only.as_deref(),
-        "web",
-    )
-    .await
-    {
-        Ok(report) => Json(json!(report)).into_response(),
-        Err(err) => bad_request("package_sync_failed", &err.to_string()),
+    let job = state.jobs.start("package", &component, tag);
+    let job_id = job.id;
+    let jobs = state.jobs.clone();
+    let ledger = state.ledger.clone();
+    let config_for_task = config.clone();
+    let source_for_task = source.clone();
+    let tag = tag.to_string();
+    tokio::spawn(async move {
+        let outcome = match crate::packages::sync_tag_with_actor(
+            config_for_task.as_ref(),
+            ledger.as_ref(),
+            &source_for_task,
+            &tag,
+            only.as_deref(),
+            "web",
+        )
+        .await
+        {
+            Ok(report) => {
+                log::info!(
+                    "manual package sync {}:{tag} finished run {:?}",
+                    source_for_task.component,
+                    report.run_id
+                );
+                serde_json::to_value(&report).map_err(|err| err.to_string())
+            }
+            Err(err) => {
+                log::warn!(
+                    "manual package sync {}:{tag} failed: {err}",
+                    source_for_task.component
+                );
+                Err(err.to_string())
+            }
+        };
+        jobs.finish(job_id, outcome);
+    });
+    (StatusCode::ACCEPTED, Json(job)).into_response()
+}
+
+async fn get_sync_job(State(state): State<AppState>, Path(job_id): Path<u64>) -> Response {
+    match state.jobs.get(job_id) {
+        Some(job) => Json(job).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"code": "job_not_found", "message": "no such sync job"}})),
+        )
+            .into_response(),
     }
 }
 
@@ -715,6 +788,61 @@ async fn update_source(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct DeleteSourceQuery {
+    #[serde(default)]
+    confirm: Option<String>,
+}
+
+/// 删除已有源：必须用 `?confirm=<组件名>` 再确认一次；旧名字写 tombstone，重启后不会复活。
+async fn delete_source(
+    State(state): State<AppState>,
+    Path(component): Path<String>,
+    Query(query): Query<DeleteSourceQuery>,
+) -> Response {
+    if state.config.current().source(&component).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"code": "source_not_found", "message": "no such source"}})),
+        )
+            .into_response();
+    }
+    if query.confirm.as_deref().map(str::trim) != Some(component.as_str()) {
+        return bad_request(
+            "confirmation_required",
+            "type the source name in ?confirm=<component> to delete it",
+        );
+    }
+    match state.config.remove_source(&component) {
+        Ok(config) => {
+            log::info!(
+                "config: removed source {component}, now {} source(s)",
+                config.sources.len()
+            );
+            Json(json!({
+                "removed": component,
+                "sources": config.sources.iter().map(source_json).collect::<Vec<_>>(),
+            }))
+            .into_response()
+        }
+        Err(SourceAddError::NotFound(message)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"code": "source_not_found", "message": message}})),
+        )
+            .into_response(),
+        Err(SourceAddError::Invalid(message)) => bad_request("invalid_source", &message),
+        Err(SourceAddError::Conflict(message)) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": {"code": "source_exists", "message": message}})),
+        )
+            .into_response(),
+        Err(SourceAddError::Persist(message)) => {
+            log::error!("config: persist removed source {component} failed: {message}");
+            server_error("config_write_failed", &message)
+        }
+    }
+}
+
 /// 从 `owner/repo` / GitHub URL / SSH URL 里取 `(owner, repo)`。
 fn parse_github_repo(input: &str) -> Option<(String, String)> {
     let value = input.trim();
@@ -949,6 +1077,13 @@ async fn api_meta(State(state): State<AppState>) -> Response {
             },
             {
                 "method": "GET",
+                "path": "/api/syncs/jobs/{id}",
+                "summary": "手动同步后台任务的状态与结果",
+                "auth": true,
+                "probe": "none",
+            },
+            {
+                "method": "GET",
                 "path": "/api/syncs/{id}",
                 "summary": "单次分发的 run + 逐目标 + 逐层",
                 "auth": true,
@@ -1018,6 +1153,14 @@ async fn api_meta(State(state): State<AppState>) -> Response {
                 "method": "PUT",
                 "path": "/api/sources/{component}",
                 "summary": "修改已有源（可改组件名 / 重命名，写接口，不自动探测）",
+                "auth": true,
+                "probe": "none",
+                "write": true,
+            },
+            {
+                "method": "DELETE",
+                "path": "/api/sources/{component}?confirm=<component>",
+                "summary": "删除已有源（需确认组件名，写 tombstone）",
                 "auth": true,
                 "probe": "none",
                 "write": true,
@@ -1979,11 +2122,16 @@ async fn api_self_check(
         }))
         .into_response();
     }
-    let token = body
+    let provided = body
         .and_then(|Json(body)| body.token)
         .map(|token| token.trim().to_string())
-        .filter(|token| !token.is_empty())
-        .unwrap_or(auth.0);
+        .filter(|token| !token.is_empty());
+    let token_source = if provided.is_some() {
+        "provided"
+    } else {
+        "login"
+    };
+    let token = provided.unwrap_or(auth.0);
     if token.is_empty()
         || token.len() > 512
         || !token.is_ascii()
@@ -2086,6 +2234,7 @@ async fn api_self_check(
         "listen_addr": open.listen_addr,
         "base_url": open.public_base_url,
         "required_roles": open.required_roles,
+        "token_source": token_source,
         "results": results,
     }))
     .into_response()
@@ -2191,6 +2340,8 @@ namespace = "cloud"
             config: Arc::new(ConfigStore::in_memory(config)),
             ledger: Arc::new(MemoryLedger::new()),
             credentials,
+
+            jobs: Arc::new(crate::jobs::SyncJobs::new()),
         })
     }
 
@@ -2265,6 +2416,27 @@ namespace = "cloud"
         body: Value,
     ) -> (StatusCode, Value) {
         send_json(app, "PUT", uri, bearer, body).await
+    }
+
+    async fn delete(app: &axum::Router, uri: &str, bearer: Option<&str>) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method("DELETE").uri(uri);
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .expect("body")
+            .to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     async fn admin_app(tag: &str, token: &str, roles: &[&str]) -> axum::Router {
@@ -2445,6 +2617,49 @@ namespace = "cloud"
     }
 
     #[tokio::test]
+    async fn deleting_a_source_requires_the_exact_name_confirmation() {
+        let app = app_with(update_source_config(), None);
+        let (status, body) = delete(&app, "/api/sources/custom", Some("test-token")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "confirmation_required");
+
+        let (status, body) = delete(
+            &app,
+            "/api/sources/custom?confirm=wrong",
+            Some("test-token"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "confirmation_required");
+
+        let (status, body) = delete(
+            &app,
+            "/api/sources/custom?confirm=custom",
+            Some("test-token"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["removed"], "custom");
+        assert!(
+            body["sources"]
+                .as_array()
+                .expect("sources")
+                .iter()
+                .all(|source| source["component"] != "custom"),
+            "{body}"
+        );
+
+        let (status, body) = delete(
+            &app,
+            "/api/sources/custom?confirm=custom",
+            Some("test-token"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "source_not_found");
+    }
+
+    #[tokio::test]
     async fn an_unknown_or_missing_token_is_unauthorized() {
         let app = admin_app("http-unknown", "wcr-admin", &["admin"]).await;
         let (status, body) = get(&app, "/api/targets", Some("wcr-nobody")).await;
@@ -2561,6 +2776,8 @@ namespace = "cloud"
             config: Arc::new(ConfigStore::in_memory(open_config())),
             ledger,
             credentials: Some(Arc::new(runtime)),
+
+            jobs: Arc::new(crate::jobs::SyncJobs::new()),
         })
     }
 
@@ -3159,6 +3376,8 @@ repository = "dayu-sec/wist-field-api"
             config: Arc::new(ConfigStore::in_memory(open_config_on(&addr.to_string()))),
             ledger: Arc::new(MemoryLedger::new()),
             credentials: Some(runtime.clone()),
+
+            jobs: Arc::new(crate::jobs::SyncJobs::new()),
         };
         let open_app_handle = tokio::spawn(async move {
             let _ = axum::serve(listener, open_router(open_state)).await;
@@ -3169,6 +3388,8 @@ repository = "dayu-sec/wist-field-api"
             config: Arc::new(ConfigStore::in_memory(open_config_on(&addr.to_string()))),
             ledger: Arc::new(MemoryLedger::new()),
             credentials: Some(runtime),
+
+            jobs: Arc::new(crate::jobs::SyncJobs::new()),
         });
 
         let (status, body) = get(&admin, "/api/api-status", Some("wcr-admin")).await;
@@ -3184,12 +3405,57 @@ repository = "dayu-sec/wist-field-api"
             post_json(&admin, "/api/api-self-check", Some("wcr-admin"), json!({})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["enabled"], true);
+        assert_eq!(body["token_source"], "login");
         let results = body["results"].as_array().expect("results");
         let ok = results
             .iter()
             .filter(|row| row["ok"] == json!(true))
             .count();
         assert_eq!(ok, results.len(), "{results:?}");
+
+        // 页面填写的 API token 真的被拿去回环调用，而不是忽略输入框。
+        let (status, body) = post_json(
+            &admin,
+            "/api/api-self-check",
+            Some("wcr-admin"),
+            json!({"token": "wcr-dl"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["token_source"], "provided");
+        let results = body["results"].as_array().expect("results");
+        let meta = results
+            .iter()
+            .find(|row| row["id"] == "meta")
+            .expect("meta row");
+        assert_eq!(meta["http_status"], 200, "{meta}");
+        let downloads = results
+            .iter()
+            .find(|row| row["id"] == "downloads")
+            .expect("downloads row");
+        assert_eq!(downloads["http_status"], 200, "{downloads}");
+
+        let (status, body) = post_json(
+            &admin,
+            "/api/api-self-check",
+            Some("wcr-admin"),
+            json!({"token": "wcr-invalid"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["token_source"], "provided");
+        let results = body["results"].as_array().expect("results");
+        let meta = results
+            .iter()
+            .find(|row| row["id"] == "meta")
+            .expect("meta row");
+        assert_eq!(meta["http_status"], 401, "{meta}");
+        assert_eq!(meta["ok"], false, "{meta}");
+        let baseline = results
+            .iter()
+            .find(|row| row["id"] == "baseline")
+            .expect("baseline row");
+        assert_eq!(baseline["ok"], true, "{baseline}");
 
         open_app_handle.abort();
     }

@@ -787,6 +787,8 @@ repository = "dayu-sec/demo"
         config: Arc::new(ConfigStore::in_memory(config)),
         ledger: Arc::new(MemoryLedger::new()),
         credentials: None,
+
+        jobs: Arc::new(wist_hub_ctrl::jobs::SyncJobs::new()),
     });
 
     let response = app
@@ -831,6 +833,8 @@ async fn run_detail_exposes_targets_and_blobs() {
         config: Arc::new(ConfigStore::in_memory(config)),
         ledger: ledger.clone(),
         credentials: None,
+
+        jobs: Arc::new(wist_hub_ctrl::jobs::SyncJobs::new()),
     });
     let response = app
         .clone()
@@ -884,6 +888,84 @@ async fn run_detail_exposes_targets_and_blobs() {
 }
 
 #[tokio::test]
+async fn manual_sync_runs_in_the_background_and_exposes_a_job() {
+    enable_fast_retry();
+    let (source_url, source) = spawn().await;
+    let (target_url, target) = spawn().await;
+    let fixture = seed_source(&source, "v1", "a");
+    let config = config_for(&source_url, &target_url);
+    let ledger = Arc::new(MemoryLedger::new());
+    let app = wist_hub_ctrl::http::router(wist_hub_ctrl::http::AppState {
+        config: Arc::new(ConfigStore::in_memory(config)),
+        ledger: ledger.clone(),
+        credentials: None,
+        jobs: Arc::new(wist_hub_ctrl::jobs::SyncJobs::new()),
+    });
+
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/syncs")
+                .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(r#"{"component":"demo","tag":"v1"}"#))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let mut job: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(job["state"], "running");
+    assert_eq!(job["kind"], "image");
+    let job_id = job["id"].as_u64().expect("job id");
+
+    for _ in 0..200 {
+        if job["state"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/syncs/jobs/{job_id}"))
+                    .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        job = serde_json::from_slice(&body).expect("json");
+    }
+    assert_eq!(job["state"], "ok", "{job}");
+    assert_eq!(job["result"]["targets"][0]["target"], "tcr");
+    assert_eq!(job["result"]["targets"][0]["state"], "ok");
+    assert!(job["run_id"].as_i64().is_some(), "{job}");
+    assert_eq!(target.tag_digest("v1"), Some(fixture.index_digest));
+
+    let missing = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/syncs/jobs/999999")
+                .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn adding_a_source_updates_the_live_configuration() {
     let config = Config::parse_with(
         r#"
@@ -902,6 +984,8 @@ namespace = "cloud"
         config: Arc::new(ConfigStore::in_memory(config)),
         ledger: Arc::new(MemoryLedger::new()),
         credentials: None,
+
+        jobs: Arc::new(wist_hub_ctrl::jobs::SyncJobs::new()),
     });
 
     let response = app
@@ -989,6 +1073,8 @@ secret_key = "secret"
         config: Arc::new(ConfigStore::in_memory(config)),
         ledger: Arc::new(MemoryLedger::new()),
         credentials: None,
+
+        jobs: Arc::new(wist_hub_ctrl::jobs::SyncJobs::new()),
     });
 
     let response = app
@@ -1067,6 +1153,8 @@ namespace = "cloud"
         config: Arc::new(ConfigStore::in_memory(config)),
         ledger: ledger.clone(),
         credentials: None,
+
+        jobs: Arc::new(wist_hub_ctrl::jobs::SyncJobs::new()),
     });
 
     let response = app
@@ -1202,6 +1290,8 @@ namespace = "cloud"
         config: Arc::new(ConfigStore::in_memory(source)),
         ledger: Arc::new(MemoryLedger::new()),
         credentials: None,
+
+        jobs: Arc::new(wist_hub_ctrl::jobs::SyncJobs::new()),
     };
     let app = wist_hub_ctrl::http::router(state);
 

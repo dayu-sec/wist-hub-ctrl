@@ -131,6 +131,30 @@ impl ConfigStore {
         *guard = next.clone();
         Ok(next)
     }
+
+    /// 删除已有源：校验 → 写 tombstone（`removed_sources`）→ 替换内存快照。
+    pub fn remove_source(&self, component: &str) -> Result<Arc<Config>, SourceAddError> {
+        validate_component_name(component)?;
+        let mut guard = self.current.write().expect("config store poisoned");
+        let config = (**guard).clone();
+        if config.source(component).is_none() {
+            return Err(SourceAddError::NotFound(format!(
+                "component {component} does not exist"
+            )));
+        }
+        let next = config
+            .with_removed_source(component)
+            .map_err(|err| SourceAddError::Invalid(err.to_string()))?;
+
+        if let Some(path) = &self.path {
+            persist_removed_source(path, component)
+                .map_err(|err| SourceAddError::Persist(format!("write overlay: {err}")))?;
+        }
+
+        let next = Arc::new(next);
+        *guard = next.clone();
+        Ok(next)
+    }
 }
 
 fn validate_component_name(name: &str) -> Result<(), SourceAddError> {
@@ -443,6 +467,51 @@ namespace = "cloud"
         let reloaded = Config::load(&config_path).expect("reload config");
         assert!(reloaded.source("existing").is_none());
         assert!(reloaded.source("renamed").is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn removing_a_source_persists_a_tombstone_and_hides_it_on_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-hub-store-remove-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let config_path = dir.join("wist-hub-ctrl.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[server]
+token = "test-token"
+
+[[sources]]
+component = "existing"
+registry = "ghcr.io"
+repository = "dayu-sec/existing"
+
+[[targets]]
+name = "tcr"
+registry = "example.invalid"
+namespace = "cloud"
+"#,
+        )
+        .expect("write config");
+
+        let store = ConfigStore::new(config_path.clone(), base_config());
+        store.remove_source("existing").expect("remove source");
+        assert!(store.current().source("existing").is_none());
+
+        let tombstone = std::fs::read_to_string(overlay_dir(&config_path).join("existing.toml"))
+            .expect("read tombstone");
+        assert!(tombstone.contains("removed_sources"), "{tombstone}");
+
+        let reloaded = Config::load(&config_path).expect("reload config");
+        assert!(reloaded.source("existing").is_none());
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -21,6 +21,7 @@ pub mod cos;
 pub mod credentials;
 pub mod github;
 pub mod http;
+pub mod jobs;
 pub mod ledger;
 pub mod oci;
 pub mod openapi;

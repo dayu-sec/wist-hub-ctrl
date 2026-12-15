@@ -11,15 +11,18 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use serde_json::json;
+use serde_json::{Value, json};
+use tower::ServiceExt;
 
 use orion_variate::vars::EnvDict;
 use wist_hub_ctrl::config::Config;
+use wist_hub_ctrl::config_store::ConfigStore;
+use wist_hub_ctrl::jobs::SyncJobs;
 use wist_hub_ctrl::ledger::{Ledger, MemoryLedger};
 use wist_hub_ctrl::packages;
 
@@ -340,6 +343,7 @@ async fn release_assets_are_uploaded_and_then_skipped() {
         .expect("package run recorded");
     assert_eq!(run.state, "ok");
     assert_eq!(run.actor, "package");
+    assert_eq!(first.run_id, Some(run.id));
     let targets = ledger.targets(run.id).await.expect("targets");
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0].target, "tx-cos");
@@ -514,6 +518,73 @@ endpoint = "{cos_url}"
             .object_state("demo", "v1.2.3", "txc", "wist-hub/demo/v1.2.3/agent.tar.gz")
             .as_deref(),
         Some("ok")
+    );
+}
+
+#[tokio::test]
+async fn manual_package_sync_runs_in_the_background_and_exposes_a_job() {
+    let (github_url, github) = spawn_github().await;
+    let (cos_url, cos) = spawn_cos().await;
+    github.set_release("v1.2.3", vec![(1, "agent.tar.gz", b"payload")]);
+    let config = config_for(&github_url, &cos_url);
+    let ledger = Arc::new(MemoryLedger::new());
+    let app = wist_hub_ctrl::http::router(wist_hub_ctrl::http::AppState {
+        config: Arc::new(ConfigStore::in_memory(config)),
+        ledger: ledger.clone(),
+        credentials: None,
+        jobs: Arc::new(SyncJobs::new()),
+    });
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sources/demo/packages/sync")
+                .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"tag":"v1.2.3"}"#))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let mut job: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(job["state"], "running");
+    assert_eq!(job["kind"], "package");
+    let job_id = job["id"].as_u64().expect("job id");
+
+    for _ in 0..200 {
+        if job["state"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/syncs/jobs/{job_id}"))
+                    .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        job = serde_json::from_slice(&body).expect("json");
+    }
+    assert_eq!(job["state"], "ok", "{job}");
+    assert_eq!(job["result"]["uploaded"], 1);
+    assert!(job["run_id"].as_i64().is_some(), "{job}");
+    assert_eq!(
+        cos.get("wist-hub/demo/v1.2.3/agent.tar.gz"),
+        Some(b"payload".to_vec())
     );
 }
 

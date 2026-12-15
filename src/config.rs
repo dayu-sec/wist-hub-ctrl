@@ -749,6 +749,18 @@ impl Config {
         Ok(next)
     }
 
+    /// 运行期删除源（调用方负责写 tombstone 与落盘）。
+    pub fn with_removed_source(&self, component: &str) -> anyhow::Result<Self> {
+        let mut next = self.clone();
+        let before = next.sources.len();
+        next.sources.retain(|item| item.component != component);
+        if next.sources.len() == before {
+            anyhow::bail!("component {component} does not exist");
+        }
+        next.validate()?;
+        Ok(next)
+    }
+
     /// 归一化：把新旧两种 target 写法收口成统一字段，并固定子存储名。
     fn normalize(&mut self) -> anyhow::Result<()> {
         for storage in &mut self.storage {
