@@ -52,12 +52,17 @@ impl From<reqwest::Error> for OssError {
 }
 
 pub struct Oss {
-    /// `https://<bucket>.oss-<region>.aliyuncs.com`（测试时可用 `endpoint` 覆盖）。
+    /// 写入根：`https://<bucket>.oss-<region>.aliyuncs.com`（测试时可用 `endpoint` 覆盖）。
     root: String,
-    /// 参与 `Host` 请求头的值（含端口，若有）。V4 签名不强制签 host。
+    /// 写入 `Host`（含端口，若有）。V4 签名不强制签 host。
     host: String,
+    /// 开放下载（预签名）根；未配 `download_endpoint` 时与写入相同。
+    presign_root: String,
     bucket: String,
     region: String,
+    /// 预签名侧的桶 / 地域（允许读写桶不同）。
+    presign_bucket: String,
+    presign_region: String,
     access_key_id: String,
     access_key_secret: String,
     http: reqwest::Client,
@@ -71,24 +76,31 @@ impl Oss {
         access_key_secret: &str,
         endpoint: Option<&str>,
     ) -> anyhow::Result<Self> {
-        let (root, host) = match endpoint.map(|value| value.trim_end_matches('/')) {
-            Some(endpoint) if !endpoint.is_empty() => {
-                let bare = endpoint
-                    .strip_prefix("https://")
-                    .or_else(|| endpoint.strip_prefix("http://"))
-                    .unwrap_or(endpoint);
-                (endpoint.to_string(), bare.to_string())
-            }
-            _ => {
-                // region 允许写成 `cn-hongkong` 或 `oss-cn-hongkong`。
-                let suffix = if region.starts_with("oss-") {
-                    region.to_string()
-                } else {
-                    format!("oss-{region}")
-                };
-                let host = format!("{bucket}.{suffix}.aliyuncs.com");
-                (format!("https://{host}"), host)
-            }
+        Self::new_with_download(
+            region,
+            bucket,
+            access_key_id,
+            access_key_secret,
+            endpoint,
+            None,
+        )
+    }
+
+    pub fn new_with_download(
+        region: &str,
+        bucket: &str,
+        access_key_id: &str,
+        access_key_secret: &str,
+        endpoint: Option<&str>,
+        download_endpoint: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let (root, host) = endpoint_parts(region, bucket, endpoint);
+        let presign_root = match download_endpoint
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(endpoint) => endpoint_parts(region, bucket, Some(endpoint)).0,
+            None => root.clone(),
         };
         let http = reqwest::Client::builder()
             .user_agent(format!("wist-hub-ctrl/{}", env!("CARGO_PKG_VERSION")))
@@ -98,8 +110,11 @@ impl Oss {
         Ok(Self {
             root,
             host,
+            presign_root,
             bucket: bucket.to_string(),
             region: region.trim_start_matches("oss-").to_string(),
+            presign_bucket: bucket.to_string(),
+            presign_region: region.trim_start_matches("oss-").to_string(),
             access_key_id: access_key_id.to_string(),
             access_key_secret: access_key_secret.to_string(),
             http,
@@ -108,6 +123,16 @@ impl Oss {
 
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// 设置预签名侧的目标桶 / 地域（不影响写入侧的 HEAD / PUT）。
+    pub fn set_presign_target(&mut self, bucket: &str, region: &str) {
+        if !bucket.trim().is_empty() {
+            self.presign_bucket = bucket.trim().to_string();
+        }
+        if !region.trim().is_empty() {
+            self.presign_region = region.trim().trim_start_matches("oss-").to_string();
+        }
     }
 
     /// 目标端是否已有这个对象，且大小一致。只看 200/404：其它状态一律当错。
@@ -184,7 +209,7 @@ impl Oss {
 
     fn presign_get_at(&self, key: &str, expires_secs: u64, timestamp: String) -> String {
         let date = sign_date(&timestamp);
-        let scope = format!("{date}/{}/oss/aliyun_v4_request", self.region);
+        let scope = format!("{date}/{}/oss/aliyun_v4_request", self.presign_region);
         let credential = format!("{}/{scope}", self.access_key_id);
         let params = [
             ("x-oss-credential".to_string(), credential),
@@ -206,18 +231,18 @@ impl Oss {
             .collect::<Vec<_>>()
             .join("&");
 
-        let canonical_resource = self.canonical_resource(key);
+        let canonical_resource = format!("/{}/{}", self.presign_bucket, encode_key(key));
         let canonical = canonical_request("GET", &canonical_resource, &query, &[], &[]);
         let string_to_sign = format!(
             "OSS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
             hex(&sha256(canonical.as_bytes()))
         );
-        let signing_key = signing_key(&self.access_key_secret, date, &self.region);
+        let signing_key = signing_key(&self.access_key_secret, date, &self.presign_region);
         let signature = hex(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
 
         format!(
             "{}{}?{query}&x-oss-signature={signature}",
-            self.root,
+            self.presign_root,
             object_path(key)
         )
     }
@@ -311,6 +336,28 @@ impl Oss {
 /// Additional Headers \n
 /// UNSIGNED-PAYLOAD
 /// ```
+fn endpoint_parts(region: &str, bucket: &str, endpoint: Option<&str>) -> (String, String) {
+    match endpoint.map(|value| value.trim_end_matches('/')) {
+        Some(endpoint) if !endpoint.is_empty() => {
+            let bare = endpoint
+                .strip_prefix("https://")
+                .or_else(|| endpoint.strip_prefix("http://"))
+                .unwrap_or(endpoint);
+            (endpoint.to_string(), bare.to_string())
+        }
+        _ => {
+            // region 允许写成 `cn-hongkong` 或 `oss-cn-hongkong`。
+            let suffix = if region.starts_with("oss-") {
+                region.to_string()
+            } else {
+                format!("oss-{region}")
+            };
+            let host = format!("{bucket}.{suffix}.aliyuncs.com");
+            (format!("https://{host}"), host)
+        }
+    }
+}
+
 fn canonical_request(
     method: &str,
     path: &str,

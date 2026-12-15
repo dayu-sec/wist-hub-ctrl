@@ -6,7 +6,7 @@
 //! 所以写 **`<配置名>.d/<component>.toml`** 覆盖层（主配置同级目录）：
 //!
 //! - 一个源一个文件，新增/删除都是文件级操作；
-//! - `Config::load` 启动时把它合并回来；
+//! - `Config::load` 启动时把它合并回来（同一覆盖层也承载现场的 `targets.toml` 数据文件）；
 //! - 文件权限 0600（里面可能有人手写的凭据引用）。
 //!
 //! 写盘成功之后才替换内存快照：校验失败 / IO 失败时，运行中的配置不变。
@@ -19,6 +19,8 @@ use crate::config::{Config, Source, overlay_dir};
 
 #[derive(Debug)]
 pub enum SourceAddError {
+    /// 来源不存在。
+    NotFound(String),
     /// 组件名已存在。
     Conflict(String),
     /// 字段不合法 / 引用不存在的 storage 等。
@@ -30,7 +32,10 @@ pub enum SourceAddError {
 impl std::fmt::Display for SourceAddError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Conflict(message) | Self::Invalid(message) | Self::Persist(message) => {
+            Self::NotFound(message)
+            | Self::Conflict(message)
+            | Self::Invalid(message)
+            | Self::Persist(message) => {
                 write!(f, "{message}")
             }
         }
@@ -89,6 +94,43 @@ impl ConfigStore {
         *guard = next.clone();
         Ok(next)
     }
+
+    /// 修改已有源：校验 → 写覆盖层（`<component>.toml`）→ 替换内存快照。
+    ///
+    /// 允许重命名：按 `original_component` 找到原源，若新名字变化则给旧名字写
+    /// tombstone，避免重启后主配置 / `sources.toml` 里的旧源又冒出来。
+    pub fn update_source(
+        &self,
+        original_component: &str,
+        source: Source,
+    ) -> Result<Arc<Config>, SourceAddError> {
+        validate_component_name(&source.component)?;
+        let mut guard = self.current.write().expect("config store poisoned");
+        let config = (**guard).clone();
+        if config.source(original_component).is_none() {
+            return Err(SourceAddError::NotFound(format!(
+                "component {original_component} does not exist"
+            )));
+        }
+        if original_component != source.component && config.source(&source.component).is_some() {
+            return Err(SourceAddError::Conflict(format!(
+                "component {} already exists",
+                source.component
+            )));
+        }
+        let next = config
+            .with_updated_source(original_component, source.clone())
+            .map_err(|err| SourceAddError::Invalid(err.to_string()))?;
+
+        if let Some(path) = &self.path {
+            persist_update(path, original_component, &source)
+                .map_err(|err| SourceAddError::Persist(format!("write overlay: {err}")))?;
+        }
+
+        let next = Arc::new(next);
+        *guard = next.clone();
+        Ok(next)
+    }
 }
 
 fn validate_component_name(name: &str) -> Result<(), SourceAddError> {
@@ -110,6 +152,23 @@ fn validate_component_name(name: &str) -> Result<(), SourceAddError> {
             "component may only contain ASCII letters, digits, '-', '_' and '.'".to_string(),
         ));
     }
+    if matches!(name.to_ascii_lowercase().as_str(), "sources" | "targets") {
+        return Err(SourceAddError::Invalid(format!(
+            "component {name} is reserved for overlay data files"
+        )));
+    }
+    Ok(())
+}
+
+fn persist_update(
+    config_path: &Path,
+    original_component: &str,
+    source: &Source,
+) -> std::io::Result<()> {
+    persist_source(config_path, source)?;
+    if original_component != source.component {
+        persist_removed_source(config_path, original_component)?;
+    }
     Ok(())
 }
 
@@ -126,9 +185,25 @@ fn persist_source(config_path: &Path, source: &Source) -> std::io::Result<()> {
             repository: &source.repository,
             username: source.username.as_deref(),
             password: source.password.as_deref(),
+            images: source.images,
             releases: source.releases,
             storage: source.storage.as_deref(),
         }],
+    };
+    let text = toml::to_string(&fragment).map_err(std::io::Error::other)?;
+    write_secure(&tmp, text.as_bytes())?;
+    std::fs::rename(&tmp, &file)?;
+    Ok(())
+}
+
+/// 重命名源时为旧名字落 tombstone；加载覆盖层时按 `removed_sources` 过滤掉旧项。
+fn persist_removed_source(config_path: &Path, component: &str) -> std::io::Result<()> {
+    let dir = overlay_dir(config_path);
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join(format!("{component}.toml"));
+    let tmp = dir.join(format!(".{component}.toml.tmp"));
+    let fragment = RemovedSourcesFragment {
+        removed_sources: vec![component],
     };
     let text = toml::to_string(&fragment).map_err(std::io::Error::other)?;
     write_secure(&tmp, text.as_bytes())?;
@@ -159,6 +234,11 @@ struct SourceFragment<'a> {
 }
 
 #[derive(serde::Serialize)]
+struct RemovedSourcesFragment<'a> {
+    removed_sources: Vec<&'a str>,
+}
+
+#[derive(serde::Serialize)]
 struct SourceRecord<'a> {
     component: &'a str,
     registry: &'a str,
@@ -167,6 +247,7 @@ struct SourceRecord<'a> {
     username: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     password: Option<&'a str>,
+    images: bool,
     #[serde(skip_serializing_if = "is_false")]
     releases: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -211,6 +292,7 @@ namespace = "cloud"
             repository: format!("dayu-sec/{component}"),
             username: None,
             password: None,
+            images: true,
             releases: false,
             storage: None,
         }
@@ -269,6 +351,103 @@ namespace = "cloud"
     }
 
     #[test]
+    fn updating_a_source_is_visible_and_reloaded_from_the_overlay() {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-hub-store-update-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let config_path = dir.join("wist-hub-ctrl.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[server]
+token = "test-token"
+
+[[sources]]
+component = "existing"
+registry = "ghcr.io"
+repository = "dayu-sec/existing"
+"#,
+        )
+        .expect("write config");
+
+        let store = ConfigStore::new(config_path.clone(), base_config());
+        let mut updated = source("existing");
+        updated.images = false;
+        store
+            .update_source("existing", updated)
+            .expect("update source");
+        let current = store.current();
+        assert!(!current.source("existing").expect("source").images);
+
+        let reloaded = Config::load(&config_path).expect("reload config");
+        let source = reloaded.source("existing").expect("source");
+        assert!(!source.images);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn renaming_a_source_persists_new_name_and_hides_the_old_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-hub-store-rename-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let config_path = dir.join("wist-hub-ctrl.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[server]
+token = "test-token"
+
+[[sources]]
+component = "existing"
+registry = "ghcr.io"
+repository = "dayu-sec/existing"
+
+[[targets]]
+name = "tcr"
+registry = "example.invalid"
+namespace = "cloud"
+"#,
+        )
+        .expect("write config");
+
+        let store = ConfigStore::new(config_path.clone(), base_config());
+        let renamed = source("renamed");
+        store
+            .update_source("existing", renamed)
+            .expect("rename source");
+        let current = store.current();
+        assert!(current.source("existing").is_none());
+        assert_eq!(
+            current.source("renamed").expect("renamed").repository,
+            "dayu-sec/renamed"
+        );
+
+        let tombstone = std::fs::read_to_string(overlay_dir(&config_path).join("existing.toml"))
+            .expect("read tombstone");
+        assert!(tombstone.contains("removed_sources"), "{tombstone}");
+        assert!(tombstone.contains("existing"), "{tombstone}");
+
+        let reloaded = Config::load(&config_path).expect("reload config");
+        assert!(reloaded.source("existing").is_none());
+        assert!(reloaded.source("renamed").is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn duplicate_and_unsafe_components_are_rejected() {
         let store = ConfigStore::in_memory(base_config());
         let err = store.add_source(source("existing")).expect_err("duplicate");
@@ -276,5 +455,12 @@ namespace = "cloud"
 
         let err = store.add_source(source("../escape")).expect_err("unsafe");
         assert!(matches!(err, SourceAddError::Invalid(_)), "{err}");
+
+        for reserved in ["sources", "targets", "Sources"] {
+            let err = store
+                .add_source(source(reserved))
+                .expect_err("reserved overlay filename");
+            assert!(matches!(err, SourceAddError::Invalid(_)), "{err}");
+        }
     }
 }

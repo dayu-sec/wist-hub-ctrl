@@ -32,6 +32,7 @@ use serde::Serialize;
 
 use crate::config::{Config, PollerConfig, Source};
 use crate::config_store::ConfigStore;
+use crate::github::Github;
 use crate::ledger::{self, Ledger, RunSummary};
 use crate::oci::{OciError, Registry};
 use crate::sync::{self, SyncRequest};
@@ -105,6 +106,26 @@ pub async fn run_round(config: &Config, ledger: &dyn Ledger) -> anyhow::Result<R
     let mut global_left = config.poller.max_per_round.max(1);
 
     'sources: for source in &config.sources {
+        if !source.images {
+            if source.releases
+                && let Err(err) = sync_release_packages(
+                    config,
+                    ledger,
+                    source,
+                    filter.as_ref(),
+                    &mut report,
+                    &mut global_left,
+                )
+                .await
+            {
+                log::warn!(
+                    "poller: {}: list releases of {}: {err}",
+                    source.component,
+                    source.repository
+                );
+            }
+            continue;
+        }
         let registry = match sync::source_registry(source) {
             Ok(registry) => registry,
             Err(err) => {
@@ -120,6 +141,22 @@ pub async fn run_round(config: &Config, ledger: &dyn Ledger) -> anyhow::Result<R
                     source.component,
                     source.repository
                 );
+                if source.releases
+                    && let Err(fallback_err) = sync_release_packages(
+                        config,
+                        ledger,
+                        source,
+                        filter.as_ref(),
+                        &mut report,
+                        &mut global_left,
+                    )
+                    .await
+                {
+                    log::warn!(
+                        "poller: {}: GitHub release fallback failed: {fallback_err}",
+                        source.component
+                    );
+                }
                 continue;
             }
         };
@@ -191,7 +228,11 @@ pub async fn run_round(config: &Config, ledger: &dyn Ledger) -> anyhow::Result<R
 
             // 包与镜像同一个 tag；没配 `releases` 的源不受影响。
             if source.releases && image_ok {
-                match crate::packages::sync_tag(config, ledger, source, &tag, None).await {
+                match crate::packages::sync_tag_with_actor(
+                    config, ledger, source, &tag, None, "poller",
+                )
+                .await
+                {
                     Ok(package_report) => {
                         if package_report.release_tag.is_some() {
                             report.packages += 1;
@@ -300,6 +341,69 @@ fn is_stale(run: &RunSummary, stale_after_secs: u64) -> bool {
         .signed_duration_since(run.started_at)
         .num_seconds();
     age.max(0) as u64 > stale_after_secs
+}
+
+/// 纯包（或镜像探测失败）的源：从 GitHub Releases 的 tag 里选版本并同步资产，
+/// 不走 registry tags/list。
+async fn sync_release_packages(
+    config: &Config,
+    ledger: &dyn Ledger,
+    source: &Source,
+    filter: Option<&Regex>,
+    report: &mut RoundReport,
+    global_left: &mut usize,
+) -> anyhow::Result<()> {
+    let github = Github::new(&config.github.api, config.github.token.as_deref())?;
+    let releases = github.releases(&source.repository, 30).await?;
+    let mut tags: Vec<String> = releases
+        .into_iter()
+        .filter(|release| !release.draft)
+        .map(|release| release.tag_name)
+        .collect();
+    tags.sort();
+    tags.dedup();
+    if let Some(filter) = filter {
+        tags.retain(|tag| filter.is_match(tag));
+    }
+    if tags.is_empty() {
+        return Ok(());
+    }
+    report.discovered += tags.len();
+    let mut tags = rank_tags(tags);
+    if config.poller.latest_only {
+        tags.truncate(1);
+    }
+    let mut left = if config.poller.latest_only {
+        1
+    } else {
+        *global_left
+    };
+    for tag in tags {
+        if left == 0 {
+            break;
+        }
+        left -= 1;
+        match crate::packages::sync_tag_with_actor(config, ledger, source, &tag, None, "poller")
+            .await
+        {
+            Ok(package_report) => {
+                if package_report.release_tag.is_some() {
+                    report.packages += 1;
+                }
+            }
+            Err(err) => {
+                report.failed += 1;
+                log::warn!(
+                    "poller: {}:{tag} package sync failed: {err}",
+                    source.component
+                );
+            }
+        }
+    }
+    if !config.poller.latest_only {
+        *global_left = left;
+    }
+    Ok(())
 }
 
 fn compile_filter(poller: &PollerConfig) -> anyhow::Result<Option<Regex>> {

@@ -8,10 +8,11 @@
 
 use anyhow::anyhow;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::config::{Config, Source, Storage};
 use crate::github::Github;
-use crate::ledger::{self, Ledger, ObjectRecord};
+use crate::ledger::{self, Ledger, NewRun, ObjectRecord, TargetUpdate};
 use crate::store::ObjectStore;
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -44,6 +45,17 @@ pub async fn sync_tag(
     source: &Source,
     tag: &str,
     only: Option<&[String]>,
+) -> anyhow::Result<PackageReport> {
+    sync_tag_with_actor(config, ledger, source, tag, only, "package").await
+}
+
+pub async fn sync_tag_with_actor(
+    config: &Config,
+    ledger: &dyn Ledger,
+    source: &Source,
+    tag: &str,
+    only: Option<&[String]>,
+    actor: &str,
 ) -> anyhow::Result<PackageReport> {
     let mut report = PackageReport {
         component: source.component.clone(),
@@ -83,6 +95,30 @@ pub async fn sync_tag(
         .filter(|asset| !asset.name.is_empty() && !asset.name.contains('/'))
         .collect();
     report.assets_total = assets.len();
+    let source_digest = release_digest(&release);
+    let source_ref = format!("github:{}#{}", source.repository, release.tag_name);
+    let previous = ledger.latest_package(&source.component, tag).await?;
+    let should_record = !previous
+        .as_ref()
+        .is_some_and(|run| run.source_digest == source_digest && run.state == ledger::OK);
+    let run_id = if should_record {
+        Some(
+            ledger
+                .begin_run(NewRun {
+                    component: &source.component,
+                    version: tag,
+                    source_ref: &source_ref,
+                    source_digest: &source_digest,
+                    actor,
+                })
+                .await?,
+        )
+    } else {
+        None
+    };
+    let total_bytes: u64 = assets.iter().map(|asset| asset.size).sum();
+    let mut any_failed = false;
+    let mut global_error: Option<String> = None;
 
     for storage in storages {
         let store = ObjectStore::from_storage(storage)?;
@@ -90,6 +126,9 @@ pub async fn sync_tag(
             storage: storage.name.clone(),
             ..Default::default()
         };
+        let mut first_error: Option<String> = None;
+        let mut blobs_done = 0usize;
+        let mut bytes_done = 0u64;
 
         for asset in &assets {
             let key = storage.key(&source.component, tag, &asset.name);
@@ -101,6 +140,7 @@ pub async fn sync_tag(
                 .content_type
                 .as_deref()
                 .unwrap_or("application/octet-stream");
+            let blob_digest = asset_digest(asset);
 
             match sync_asset(
                 &github,
@@ -116,16 +156,38 @@ pub async fn sync_tag(
             )
             .await
             {
-                Ok(true) => summary.uploaded += 1,
-                Ok(false) => summary.skipped += 1,
+                Ok(uploaded_now) => {
+                    if uploaded_now {
+                        summary.uploaded += 1;
+                    } else {
+                        summary.skipped += 1;
+                    }
+                    blobs_done += 1;
+                    bytes_done += asset.size;
+                    let state = if uploaded_now { "uploaded" } else { "skipped" };
+                    if let Some(run_id) = run_id {
+                        let _ = ledger
+                            .blob(run_id, &storage.name, &blob_digest, asset.size, state)
+                            .await;
+                    }
+                }
                 Err(err) => {
                     summary.failed += 1;
+                    let message = err.to_string();
+                    if first_error.is_none() {
+                        first_error = Some(message.clone());
+                    }
                     log::warn!(
                         "packages: {} {tag} {} -> {}: {err}",
                         source.component,
                         storage.name,
                         key
                     );
+                    if let Some(run_id) = run_id {
+                        let _ = ledger
+                            .blob(run_id, &storage.name, &blob_digest, asset.size, "failed")
+                            .await;
+                    }
                     record(
                         ledger,
                         source,
@@ -141,10 +203,60 @@ pub async fn sync_tag(
             }
         }
 
+        let state = if summary.failed > 0 {
+            ledger::FAILED
+        } else if summary.uploaded > 0 {
+            ledger::OK
+        } else {
+            ledger::SKIPPED
+        };
+        if let Some(run_id) = run_id
+            && let Err(err) = ledger
+                .target(TargetUpdate {
+                    run_id,
+                    target: &storage.name,
+                    state,
+                    target_digest: Some(&source_digest),
+                    blobs_total: assets.len(),
+                    blobs_done,
+                    bytes_total: total_bytes,
+                    bytes_done,
+                    error: first_error.as_deref(),
+                })
+                .await
+        {
+            log::warn!("packages: ledger target {}: {err}", storage.name);
+        }
+        if summary.failed > 0 {
+            any_failed = true;
+            if global_error.is_none() {
+                global_error = first_error.clone();
+            }
+        }
+
         report.uploaded += summary.uploaded;
         report.skipped += summary.skipped;
         report.failed += summary.failed;
         report.storages.push(summary);
+    }
+
+    if let Some(run_id) = run_id {
+        let run_state = if any_failed {
+            ledger::FAILED
+        } else {
+            ledger::OK
+        };
+        if let Err(err) = ledger
+            .finish_run(
+                run_id,
+                run_state,
+                any_failed.then_some("package_failed"),
+                global_error.as_deref(),
+            )
+            .await
+        {
+            log::warn!("packages: finish run {run_id}: {err}");
+        }
     }
 
     // 每轮都有 HEAD 跳过，全部无事时降级成 debug，避免 60s 刷屏。
@@ -239,6 +351,30 @@ async fn record(
     if let Err(err) = ledger.object(record).await {
         log::warn!("packages: ledger object {key}: {err}");
     }
+}
+
+fn release_digest(release: &crate::github::Release) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(release.tag_name.as_bytes());
+    for asset in &release.assets {
+        hasher.update(b"\0");
+        hasher.update(asset.name.as_bytes());
+        hasher.update(asset.size.to_le_bytes());
+        if let Some(digest) = &asset.digest {
+            hasher.update(digest.as_bytes());
+        }
+    }
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+fn asset_digest(asset: &crate::github::Asset) -> String {
+    if let Some(digest) = asset.digest.as_deref().filter(|digest| !digest.is_empty()) {
+        return digest.to_string();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(asset.name.as_bytes());
+    hasher.update(asset.size.to_le_bytes());
+    format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
 fn select_storages<'a>(

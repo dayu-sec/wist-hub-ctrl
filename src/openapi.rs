@@ -10,12 +10,10 @@ use serde_json::{Value, json};
 /// 没配对外基址时给调用方的占位符（与文档 §4.1 一致）。
 pub const PLACEHOLDER_BASE: &str = "https://<开放面地址>";
 
-/// 一个可选的 target（云 / 地域端点）。OpenAPI 用它的名字生成有限枚举，
-/// 用 hint 说明这朵云/这个地域的实际落点。
+/// 一个可选的 target（云 / 地域端点）。OpenAPI 用它的名字生成有限枚举。
 #[derive(Debug, Clone)]
 pub struct TargetOption {
     pub name: String,
-    pub hint: String,
 }
 
 pub fn open_surface(version: &str, base_url: Option<&str>, targets: &[TargetOption]) -> Value {
@@ -27,19 +25,12 @@ pub fn open_surface(version: &str, base_url: Option<&str>, targets: &[TargetOpti
         None
     } else {
         let names: Vec<&str> = targets.iter().map(|target| target.name.as_str()).collect();
-        let hints = targets
-            .iter()
-            .map(|target| format!("{}（{}）", target.name, target.hint))
-            .collect::<Vec<_>>()
-            .join("；");
         Some(json!({
             "name": "target",
             "in": "query",
             "required": false,
             "schema": { "type": "string", "enum": names },
-            "description": format!(
-                "目标云/地域端点（[[targets]].name）。可选：{hints}。省略 = source + 全部 target（目录用途）"
-            )
+            "description": "目标端名称；省略时返回全部 target。"
         }))
     };
     let mut downloads_parameters = vec![
@@ -96,15 +87,14 @@ pub fn open_surface(version: &str, base_url: Option<&str>, targets: &[TargetOpti
             "/open/v1/components/{component}/downloads": {
                 "get": {
                     "summary": "组件下载地址（可按 target 选云 / 地域）",
-                    "description": "镜像引用 + Release 包预签名 URL。只返回凭据 resources.components 范围内的组件。\
-                        指定 target 时只返回该 target 的镜像与它对应存储的包；省略时返回 source + 全部 target，供发现/目录用途。",
+                    "description": "镜像引用 + Release 包预签名 URL；按凭据 resources.components 过滤。",
                     "parameters": downloads_parameters,
                     "responses": {
-                        "200": { "description": "component / version / expires_in / images[] / packages[]；指定 target 时额外返回 recommended（该 target 的 image 与 packages）。预签名 URL 有效期由服务端固定（300s）" },
-                        "400": { "description": "version_required：未给版本且没有可用的分发记录" },
+                        "200": { "description": "下载地址；签名 URL 300s 过期" },
+                        "400": { "description": "缺少版本且无可用记录" },
                         "401": { "description": "缺少 / 无效令牌" },
-                        "403": { "description": "缺少角色，或凭据没有声明 resources.components" },
-                        "404": { "description": "组件不存在、不在凭据授权范围；target 不存在（target_not_found）或目录中定义但当前未配置（target_not_configured）" },
+                        "403": { "description": "缺少 download 权限" },
+                        "404": { "description": "组件或 target 不存在" },
                         "500": { "description": "账本不可用" }
                     }
                 }
@@ -189,11 +179,9 @@ mod tests {
         let targets = [
             TargetOption {
                 name: "txc-cn".to_string(),
-                hint: "dy-sec.tencentcloudcr.com · cos/ap-guangzhou".to_string(),
             },
             TargetOption {
                 name: "ali-cn".to_string(),
-                hint: "cn-hangzhou.cr.aliyuncs.com · oss/cn-hangzhou".to_string(),
             },
         ];
         let parameters = parameters(&targets);
@@ -203,8 +191,30 @@ mod tests {
             .expect("target parameter");
         assert_eq!(target["schema"]["enum"], json!(["txc-cn", "ali-cn"]));
         let description = target["description"].as_str().expect("description");
-        assert!(description.contains("txc-cn"), "{description}");
-        assert!(description.contains("cos/ap-guangzhou"), "{description}");
+        assert!(!description.contains("txc-cn"), "{description}");
+    }
+
+    #[test]
+    fn downloads_docs_stay_concise() {
+        let targets = [TargetOption {
+            name: "txc-cn".to_string(),
+        }];
+        let spec = open_surface("0", None, &targets);
+        let operation = &spec["paths"]["/open/v1/components/{component}/downloads"]["get"];
+        let target = operation["parameters"]
+            .as_array()
+            .expect("parameters")
+            .iter()
+            .find(|parameter| parameter["name"] == "target")
+            .expect("target parameter");
+        assert_eq!(target["description"], "目标端名称；省略时返回全部 target。");
+        let responses = operation["responses"].as_object().expect("responses");
+        for status in ["200", "400", "401", "403", "404", "500"] {
+            let description = responses[status]["description"]
+                .as_str()
+                .expect("response description");
+            assert!(description.chars().count() <= 24, "{status}: {description}");
+        }
     }
 
     #[test]

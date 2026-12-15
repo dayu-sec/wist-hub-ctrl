@@ -19,6 +19,7 @@ pub struct RunSummary {
     pub id: i64,
     pub component: String,
     pub version: String,
+    pub source_ref: String,
     pub source_digest: String,
     pub state: String,
     pub actor: String,
@@ -119,6 +120,13 @@ pub trait Ledger: Send + Sync {
 
     /// 同一个 `(component, version)` 最近一次 run。轮询用它判断「已同步 / 在跑 / 失败待人工」。
     async fn latest(&self, component: &str, version: &str) -> anyhow::Result<Option<RunSummary>>;
+
+    /// 最近一次 Release 包（`source_ref` 以 `github:` 开头）的 run。
+    async fn latest_package(
+        &self,
+        component: &str,
+        version: &str,
+    ) -> anyhow::Result<Option<RunSummary>>;
 
     /// 包落地审计（P1：Release 资产 → 对象存储）。只写不读，正确性靠目标端 HEAD。
     async fn object(&self, object: ObjectRecord<'_>) -> anyhow::Result<()>;
@@ -259,11 +267,11 @@ impl Ledger for MemoryLedger {
         let mut state = self.inner.lock().expect("ledger poisoned");
         state.next_id += 1;
         let id = state.next_id;
-        let _ = run.source_ref;
         state.runs.push(RunSummary {
             id,
             component: run.component.to_string(),
             version: run.version.to_string(),
+            source_ref: run.source_ref.to_string(),
             source_digest: run.source_digest.to_string(),
             state: RUNNING.to_string(),
             actor: run.actor.to_string(),
@@ -285,7 +293,12 @@ impl Ledger for MemoryLedger {
         Ok(state
             .runs
             .iter()
-            .filter(|run| run.id != run_id && run.component == component && run.version == version)
+            .filter(|run| {
+                run.id != run_id
+                    && run.component == component
+                    && run.version == version
+                    && !run.source_ref.starts_with("github:")
+            })
             .max_by_key(|run| (run.started_at, run.id))
             .map(|run| run.source_digest.clone()))
     }
@@ -416,7 +429,29 @@ impl Ledger for MemoryLedger {
         Ok(state
             .runs
             .iter()
-            .filter(|run| run.component == component && run.version == version)
+            .filter(|run| {
+                run.component == component
+                    && run.version == version
+                    && !run.source_ref.starts_with("github:")
+            })
+            .max_by_key(|run| (run.started_at, run.id))
+            .cloned())
+    }
+
+    async fn latest_package(
+        &self,
+        component: &str,
+        version: &str,
+    ) -> anyhow::Result<Option<RunSummary>> {
+        let state = self.inner.lock().expect("ledger poisoned");
+        Ok(state
+            .runs
+            .iter()
+            .filter(|run| {
+                run.component == component
+                    && run.version == version
+                    && run.source_ref.starts_with("github:")
+            })
             .max_by_key(|run| (run.started_at, run.id))
             .cloned())
     }
@@ -550,6 +585,7 @@ mod pg {
             sqlx::query_scalar(
                 "select source_digest from hub_run \
                  where component = $1 and version = $2 and id <> $3 \
+                   and source_ref not like 'github:%' \
                  order by started_at desc, id desc limit 1",
             )
             .bind(component)
@@ -642,6 +678,7 @@ mod pg {
                 id: i64,
                 component: String,
                 version: String,
+                source_ref: String,
                 source_digest: String,
                 state: String,
                 actor: String,
@@ -651,8 +688,9 @@ mod pg {
                 finished_at: Option<DateTime<Utc>>,
             }
             let rows = sqlx::query_as::<_, Row>(
-                "select id, component, version, source_digest, state, actor, error_code, message, \
-                 started_at, finished_at from hub_run order by started_at desc, id desc limit $1",
+                "select id, component, version, source_ref, source_digest, state, actor, \
+                 error_code, message, started_at, finished_at from hub_run \
+                 order by started_at desc, id desc limit $1",
             )
             .bind(limit.clamp(1, 500))
             .fetch_all(&self.pool)
@@ -664,6 +702,7 @@ mod pg {
                     id: row.id,
                     component: row.component,
                     version: row.version,
+                    source_ref: row.source_ref,
                     source_digest: row.source_digest,
                     state: row.state,
                     actor: row.actor,
@@ -681,6 +720,7 @@ mod pg {
                 id: i64,
                 component: String,
                 version: String,
+                source_ref: String,
                 source_digest: String,
                 state: String,
                 actor: String,
@@ -690,8 +730,8 @@ mod pg {
                 finished_at: Option<DateTime<Utc>>,
             }
             let row = sqlx::query_as::<_, Row>(
-                "select id, component, version, source_digest, state, actor, error_code, message, \
-                 started_at, finished_at from hub_run where id = $1",
+                "select id, component, version, source_ref, source_digest, state, actor, \
+                 error_code, message, started_at, finished_at from hub_run where id = $1",
             )
             .bind(run_id)
             .fetch_optional(&self.pool)
@@ -701,6 +741,7 @@ mod pg {
                 id: row.id,
                 component: row.component,
                 version: row.version,
+                source_ref: row.source_ref,
                 source_digest: row.source_digest,
                 state: row.state,
                 actor: row.actor,
@@ -789,6 +830,7 @@ mod pg {
                 id: i64,
                 component: String,
                 version: String,
+                source_ref: String,
                 source_digest: String,
                 state: String,
                 actor: String,
@@ -798,9 +840,10 @@ mod pg {
                 finished_at: Option<DateTime<Utc>>,
             }
             let row = sqlx::query_as::<_, Row>(
-                "select id, component, version, source_digest, state, actor, error_code, message, \
-                 started_at, finished_at from hub_run \
-                 where component = $1 and version = $2 order by started_at desc, id desc limit 1",
+                "select id, component, version, source_ref, source_digest, state, actor, \
+                 error_code, message, started_at, finished_at from hub_run \
+                 where component = $1 and version = $2 and source_ref not like 'github:%' \
+                 order by started_at desc, id desc limit 1",
             )
             .bind(component)
             .bind(version)
@@ -811,6 +854,52 @@ mod pg {
                 id: row.id,
                 component: row.component,
                 version: row.version,
+                source_ref: row.source_ref,
+                source_digest: row.source_digest,
+                state: row.state,
+                actor: row.actor,
+                error_code: row.error_code,
+                message: row.message,
+                started_at: row.started_at,
+                finished_at: row.finished_at,
+            }))
+        }
+
+        async fn latest_package(
+            &self,
+            component: &str,
+            version: &str,
+        ) -> anyhow::Result<Option<RunSummary>> {
+            #[derive(sqlx::FromRow)]
+            struct Row {
+                id: i64,
+                component: String,
+                version: String,
+                source_ref: String,
+                source_digest: String,
+                state: String,
+                actor: String,
+                error_code: Option<String>,
+                message: Option<String>,
+                started_at: DateTime<Utc>,
+                finished_at: Option<DateTime<Utc>>,
+            }
+            let row = sqlx::query_as::<_, Row>(
+                "select id, component, version, source_ref, source_digest, state, actor, \
+                 error_code, message, started_at, finished_at from hub_run \
+                 where component = $1 and version = $2 and source_ref like 'github:%' \
+                 order by started_at desc, id desc limit 1",
+            )
+            .bind(component)
+            .bind(version)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| anyhow::anyhow!("latest package run: {err}"))?;
+            Ok(row.map(|row| RunSummary {
+                id: row.id,
+                component: row.component,
+                version: row.version,
+                source_ref: row.source_ref,
                 source_digest: row.source_digest,
                 state: row.state,
                 actor: row.actor,

@@ -20,7 +20,7 @@ use serde_json::json;
 
 use orion_variate::vars::EnvDict;
 use wist_hub_ctrl::config::Config;
-use wist_hub_ctrl::ledger::MemoryLedger;
+use wist_hub_ctrl::ledger::{Ledger, MemoryLedger};
 use wist_hub_ctrl::packages;
 
 // ── 假 GitHub ──────────────────────────────────────────────────────────────
@@ -333,6 +333,19 @@ async fn release_assets_are_uploaded_and_then_skipped() {
             .as_deref(),
         Some("ok")
     );
+    let runs = ledger.recent(10).await.expect("runs");
+    let run = runs
+        .iter()
+        .find(|run| run.component == "demo" && run.version == "v1.2.3")
+        .expect("package run recorded");
+    assert_eq!(run.state, "ok");
+    assert_eq!(run.actor, "package");
+    let targets = ledger.targets(run.id).await.expect("targets");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].target, "tx-cos");
+    assert_eq!(targets[0].state, "ok");
+    assert_eq!(targets[0].blobs_total, 1);
+    assert_eq!(targets[0].blobs_done, 1);
 
     // 第二轮：目标端 HEAD 命中，零 PUT。
     let second = packages::sync_tag(&config, &ledger, source, "v1.2.3", None)
@@ -351,6 +364,34 @@ async fn release_assets_are_uploaded_and_then_skipped() {
             )
             .as_deref(),
         Some("skipped")
+    );
+    // 同 Release digest 且上次 OK：不重复写 run。
+    let runs_after = ledger.recent(10).await.expect("runs");
+    assert_eq!(
+        runs_after
+            .iter()
+            .filter(|run| run.component == "demo" && run.version == "v1.2.3")
+            .count(),
+        1,
+        "{runs_after:?}"
+    );
+    let latest_package = ledger
+        .latest_package("demo", "v1.2.3")
+        .await
+        .expect("latest package")
+        .expect("package run");
+    assert_eq!(latest_package.id, run.id);
+    assert!(
+        latest_package
+            .source_ref
+            .starts_with("github:dayu-sec/demo#")
+    );
+    assert!(
+        ledger
+            .latest("demo", "v1.2.3")
+            .await
+            .expect("latest")
+            .is_none()
     );
 }
 

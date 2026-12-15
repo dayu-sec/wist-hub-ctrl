@@ -19,7 +19,7 @@ use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use chrono::{Duration, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -51,10 +51,15 @@ pub fn admin_router(state: AppState) -> axum::Router {
     let protected = axum::Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
-        .route("/api/syncs", get(list_syncs))
+        .route("/api/syncs", get(list_syncs).post(manual_sync))
         .route("/api/syncs/{id}", get(get_sync))
+        .route(
+            "/api/sources/{component}/packages/sync",
+            post(manual_package_sync),
+        )
         .route("/api/targets", get(list_targets))
         .route("/api/sources", post(add_source))
+        .route("/api/sources/{component}", put(update_source))
         .route("/api/sources/{component}/artifacts", get(source_artifacts))
         .route("/api/components", get(list_components))
         .route("/api/storages", get(list_storages))
@@ -267,6 +272,108 @@ async fn list_syncs(State(state): State<AppState>) -> Response {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct ManualSyncRequest {
+    component: String,
+    tag: String,
+    #[serde(default)]
+    targets: Option<Vec<String>>,
+    #[serde(default)]
+    force: bool,
+}
+
+/// 手动触发一次镜像分发（控制台“手动同步”按钮）。
+async fn manual_sync(
+    State(state): State<AppState>,
+    Json(body): Json<ManualSyncRequest>,
+) -> Response {
+    let config = state.config.current();
+    let component = body.component.trim();
+    let tag = body.tag.trim();
+    if component.is_empty() || tag.is_empty() {
+        return bad_request("invalid_sync_request", "component and tag are required");
+    }
+    if config.source(component).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"code": "source_not_found", "message": "no such source"}})),
+        )
+            .into_response();
+    }
+    let targets = body
+        .targets
+        .map(|names| {
+            names
+                .into_iter()
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|names| !names.is_empty());
+    let request = sync::SyncRequest {
+        component: component.to_string(),
+        tag: tag.to_string(),
+        targets,
+        force: body.force,
+        dry_run: false,
+        actor: "web".to_string(),
+    };
+    match sync::run(&config, state.ledger.as_ref(), request).await {
+        Ok(report) => Json(json!(report)).into_response(),
+        Err(err) => bad_request("sync_failed", &err.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ManualPackageSyncRequest {
+    tag: String,
+    #[serde(default)]
+    storage: Option<Vec<String>>,
+}
+
+/// 手动把某个 tag 的 Release 资产同步到对象存储（不依赖 poller / 源上的 releases 开关）。
+async fn manual_package_sync(
+    State(state): State<AppState>,
+    Path(component): Path<String>,
+    Json(body): Json<ManualPackageSyncRequest>,
+) -> Response {
+    let config = state.config.current();
+    let Some(source) = config.source(&component) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"code": "source_not_found", "message": "no such source"}})),
+        )
+            .into_response();
+    };
+    let tag = body.tag.trim();
+    if tag.is_empty() {
+        return bad_request("invalid_sync_request", "tag is required");
+    }
+    let only = body
+        .storage
+        .map(|names| {
+            names
+                .into_iter()
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|names| !names.is_empty());
+    match crate::packages::sync_tag_with_actor(
+        &config,
+        state.ledger.as_ref(),
+        source,
+        tag,
+        only.as_deref(),
+        "web",
+    )
+    .await
+    {
+        Ok(report) => Json(json!(report)).into_response(),
+        Err(err) => bad_request("package_sync_failed", &err.to_string()),
+    }
+}
+
 /// 一次同步的详情：run + 每个 target 的快照 + 逐层状态（Web 详情页用）。
 async fn get_sync(State(state): State<AppState>, Path(run_id): Path<i64>) -> Response {
     let run = match state.ledger.run(run_id).await {
@@ -310,12 +417,13 @@ async fn list_targets(State(state): State<AppState>) -> Response {
             json!({
                 "name": target.name,
                 "registry": target.registry,
+                "download_registry": target.download_registry,
                 "namespace": target.namespace,
                 "insecure": target.insecure,
                 "has_credentials": target.username.is_some(),
-                // 对象存储是 target 的子项；只给地址，不给凭据。
+                // 二进制制品包存储与镜像并列；响应字段保留 storage 兼容。
                 "storage": target
-                    .storage
+                    .binary_packages
                     .as_ref()
                     .map(|storage| storage_json(storage, Some(&target.name))),
             })
@@ -355,6 +463,8 @@ struct NewSourceRequest {
     password: Option<String>,
     /// `None` = 按配置自动判断（仅 `repo` 写法）。
     #[serde(default)]
+    images: Option<bool>,
+    #[serde(default)]
     releases: Option<bool>,
     #[serde(default)]
     storage: Option<Vec<String>>,
@@ -364,7 +474,7 @@ async fn add_source(State(state): State<AppState>, Json(body): Json<NewSourceReq
     let current = state.config.current();
     let mut notes = Vec::new();
 
-    let (component, registry, repository, releases, storage) = if let Some(repo) = body
+    let (component, registry, repository, images, releases, storage) = if let Some(repo) = body
         .repo
         .as_deref()
         .map(str::trim)
@@ -389,6 +499,7 @@ async fn add_source(State(state): State<AppState>, Json(body): Json<NewSourceReq
             name.clone(),
             "ghcr.io".to_string(),
             format!("{owner}/{name}"),
+            body.images.unwrap_or(true),
             releases,
             None,
         )
@@ -416,6 +527,7 @@ async fn add_source(State(state): State<AppState>, Json(body): Json<NewSourceReq
             component,
             registry,
             repository,
+            body.images.unwrap_or(true),
             body.releases.unwrap_or(false),
             storage,
         )
@@ -433,6 +545,7 @@ async fn add_source(State(state): State<AppState>, Json(body): Json<NewSourceReq
             .password
             .map(|value| value.trim().to_string())
             .filter(|v| !v.is_empty()),
+        images,
         releases,
         storage,
     };
@@ -456,6 +569,11 @@ async fn add_source(State(state): State<AppState>, Json(body): Json<NewSourceReq
             )
                 .into_response()
         }
+        Err(SourceAddError::NotFound(message)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"code": "source_not_found", "message": message}})),
+        )
+            .into_response(),
         Err(SourceAddError::Conflict(message)) => (
             StatusCode::CONFLICT,
             Json(json!({"error": {"code": "source_exists", "message": message}})),
@@ -466,6 +584,131 @@ async fn add_source(State(state): State<AppState>, Json(body): Json<NewSourceReq
             log::error!(
                 "config: persist source {} failed: {message}",
                 source.component
+            );
+            server_error("config_write_failed", &message)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateSourceRequest {
+    /// 新组件名（重命名）；省略时如果只改了仓库路径且原名取自仓库名，会自动跟随。
+    #[serde(default)]
+    component: Option<String>,
+    #[serde(default)]
+    registry: Option<String>,
+    #[serde(default)]
+    repository: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    images: Option<bool>,
+    #[serde(default)]
+    releases: Option<bool>,
+    #[serde(default)]
+    storage: Option<Vec<String>>,
+}
+
+/// 修改已有源：其余字段按请求体覆盖（凭据留空 = 保持原值）；支持改名。
+async fn update_source(
+    State(state): State<AppState>,
+    Path(component): Path<String>,
+    Json(body): Json<UpdateSourceRequest>,
+) -> Response {
+    let current = state.config.current();
+    let Some(existing) = current.source(&component) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"code": "source_not_found", "message": "no such source"}})),
+        )
+            .into_response();
+    };
+    let original_leaf = existing.leaf().to_string();
+    let mut next = existing.clone();
+    if let Some(repository) = body.repository {
+        let value = repository.trim();
+        if value.is_empty() {
+            return bad_request("invalid_source", "repository cannot be empty");
+        }
+        next.repository = value.to_string();
+    }
+    if let Some(component) = body.component {
+        let value = component.trim();
+        if value.is_empty() {
+            return bad_request("invalid_source", "component cannot be empty");
+        }
+        next.component = value.to_string();
+    } else if next.repository != existing.repository && existing.component == original_leaf {
+        // 组件名约定取自仓库最后一段：只改仓库路径时同步改名，避免只改 path 不改名称。
+        if let Some((_, name)) = parse_github_repo(&next.repository) {
+            next.component = name;
+        }
+    }
+    if let Some(registry) = body.registry {
+        next.registry = registry.trim().to_string();
+    }
+    if let Some(username) = body.username {
+        let value = username.trim();
+        if !value.is_empty() {
+            next.username = Some(value.to_string());
+        }
+    }
+    if let Some(password) = body.password {
+        let value = password.trim();
+        if !value.is_empty() {
+            next.password = Some(value.to_string());
+        }
+    }
+    if let Some(images) = body.images {
+        next.images = images;
+    }
+    if let Some(releases) = body.releases {
+        next.releases = releases;
+    }
+    if let Some(storage) = body.storage {
+        let names: Vec<String> = storage
+            .into_iter()
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect();
+        next.storage = (!names.is_empty()).then_some(names);
+    }
+
+    match state.config.update_source(&component, next.clone()) {
+        Ok(config) => {
+            if next.component != component {
+                log::info!("config: renamed source {component} -> {}", next.component);
+            }
+            log::info!(
+                "config: updated source {} ({}), images={}, releases={}",
+                next.component,
+                next.image(),
+                next.images,
+                next.releases
+            );
+            Json(json!({
+                "source": source_json(&next),
+                "sources": config.sources.iter().map(source_json).collect::<Vec<_>>(),
+            }))
+            .into_response()
+        }
+        Err(SourceAddError::NotFound(message)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"code": "source_not_found", "message": message}})),
+        )
+            .into_response(),
+        Err(SourceAddError::Invalid(message)) => bad_request("invalid_source", &message),
+        Err(SourceAddError::Conflict(message)) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": {"code": "source_exists", "message": message}})),
+        )
+            .into_response(),
+        Err(SourceAddError::Persist(message)) => {
+            log::error!(
+                "config: persist source {} failed: {message}",
+                next.component
             );
             server_error("config_write_failed", &message)
         }
@@ -513,22 +756,38 @@ async fn source_artifacts(
             .into_response();
     };
 
-    let (tags, image_error) = match sync::source_registry(source) {
-        Ok(registry) => match registry.tags_list(&source.repository).await {
-            Ok(tags) => {
-                let mut tags = rank_tags(tags);
-                tags.truncate(30);
-                (tags, None)
-            }
+    let (tags, image_error) = if !source.images {
+        (Vec::new(), None)
+    } else {
+        match sync::source_registry(source) {
+            Ok(registry) => match registry.tags_list(&source.repository).await {
+                Ok(tags) => {
+                    let ranked = rank_tags(tags);
+                    let picked = pick_channel_versions(&ranked, |tag| tag.as_str());
+                    (picked, None)
+                }
+                Err(err) => (Vec::new(), Some(err.to_string())),
+            },
             Err(err) => (Vec::new(), Some(err.to_string())),
-        },
-        Err(err) => (Vec::new(), Some(err.to_string())),
+        }
     };
 
     let (releases, release_error) =
         match Github::new(&config.github.api, config.github.token.as_deref()) {
-            Ok(github) => match github.releases(&source.repository, 10).await {
-                Ok(releases) => (releases, None),
+            Ok(github) => match github.releases(&source.repository, 30).await {
+                Ok(mut releases) => {
+                    releases.sort_by(|left, right| {
+                        let (left_semver, left_version) = version_sort_key(&left.tag_name);
+                        let (right_semver, right_version) = version_sort_key(&right.tag_name);
+                        right_semver
+                            .cmp(&left_semver)
+                            .then_with(|| right_version.cmp(&left_version))
+                            .then_with(|| right.tag_name.cmp(&left.tag_name))
+                    });
+                    let picked =
+                        pick_channel_versions(&releases, |release| release.tag_name.as_str());
+                    (picked, None)
+                }
                 Err(err) => (Vec::new(), Some(err.to_string())),
             },
             Err(err) => (Vec::new(), Some(err.to_string())),
@@ -547,6 +806,83 @@ async fn source_artifacts(
         "release_error": release_error,
     }))
     .into_response()
+}
+
+/// 版本通道（用于源详情页按通道挑版本）：stable > beta > alpha。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionChannel {
+    Stable,
+    Beta,
+    Alpha,
+}
+
+fn version_channel(tag: &str) -> VersionChannel {
+    let raw = tag.strip_prefix('v').unwrap_or(tag);
+    if let Ok(version) = semver::Version::parse(raw) {
+        if version.pre.is_empty() {
+            return VersionChannel::Stable;
+        }
+        let first = version
+            .pre
+            .as_str()
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if first.starts_with("beta") {
+            return VersionChannel::Beta;
+        }
+        return VersionChannel::Alpha;
+    }
+    let lower = tag.to_ascii_lowercase();
+    if lower.contains("beta") {
+        VersionChannel::Beta
+    } else if lower.contains("alpha") {
+        VersionChannel::Alpha
+    } else {
+        VersionChannel::Stable
+    }
+}
+
+fn version_sort_key(tag: &str) -> (u8, semver::Version) {
+    let raw = tag.strip_prefix('v').unwrap_or(tag);
+    match semver::Version::parse(raw) {
+        Ok(version) => (1, version),
+        Err(_) => (0, semver::Version::new(0, 0, 0)),
+    }
+}
+
+/// 从已按版本从新到旧排好的列表里选最多 3 个：
+/// 先每个通道（stable / beta / alpha）取最新一个，不够 3 个再按版本序补齐。
+fn pick_channel_versions<T: Clone>(ordered: &[T], tag_of: impl Fn(&T) -> &str) -> Vec<T> {
+    const MAX: usize = 3;
+    let mut picked: Vec<usize> = Vec::new();
+    let mut seen_channels: Vec<VersionChannel> = Vec::new();
+    for (index, item) in ordered.iter().enumerate() {
+        if picked.len() >= MAX {
+            break;
+        }
+        let channel = version_channel(tag_of(item));
+        if !seen_channels.contains(&channel) {
+            seen_channels.push(channel);
+            picked.push(index);
+        }
+    }
+    if picked.len() < MAX {
+        for index in 0..ordered.len() {
+            if picked.len() >= MAX {
+                break;
+            }
+            if !picked.contains(&index) {
+                picked.push(index);
+            }
+        }
+    }
+    picked.sort_unstable();
+    picked
+        .into_iter()
+        .filter_map(|index| ordered.get(index).cloned())
+        .collect()
 }
 
 /// 开放面的自述：只列开放接口，**不提管理接口**。
@@ -619,6 +955,22 @@ async fn api_meta(State(state): State<AppState>) -> Response {
                 "probe": "sync_detail",
             },
             {
+                "method": "POST",
+                "path": "/api/syncs",
+                "summary": "手动触发镜像分发（写接口，不自动探测）",
+                "auth": true,
+                "probe": "none",
+                "write": true,
+            },
+            {
+                "method": "POST",
+                "path": "/api/sources/{component}/packages/sync",
+                "summary": "手动同步 Release 包到对象存储（写接口，不自动探测）",
+                "auth": true,
+                "probe": "none",
+                "write": true,
+            },
+            {
                 "method": "GET",
                 "path": "/api/components",
                 "summary": "组件清单 + 最近一次分发",
@@ -658,6 +1010,14 @@ async fn api_meta(State(state): State<AppState>) -> Response {
                 "method": "POST",
                 "path": "/api/sources",
                 "summary": "新增订阅源（写接口，不自动探测）",
+                "auth": true,
+                "probe": "none",
+                "write": true,
+            },
+            {
+                "method": "PUT",
+                "path": "/api/sources/{component}",
+                "summary": "修改已有源（可改组件名 / 重命名，写接口，不自动探测）",
                 "auth": true,
                 "probe": "none",
                 "write": true,
@@ -756,7 +1116,7 @@ async fn list_storages(State(state): State<AppState>) -> Response {
         storages.push(storage_json(storage, None));
     }
     for target in &config.targets {
-        if let Some(storage) = &target.storage {
+        if let Some(storage) = &target.binary_packages {
             storages.push(storage_json(storage, Some(&target.name)));
         }
     }
@@ -899,33 +1259,35 @@ async fn component_downloads_response(
     }
 
     let mut images = Vec::new();
-    if target_filter.is_none() {
-        images.push(json!({
-            "target": "source",
-            "reference": format!(
-                "{}/{}:{version}",
-                source.registry.trim_end_matches('/'),
-                source.repository
-            ),
-            "state": "source",
-            "digest": null,
-        }));
-    }
-    for target in &config.targets {
-        if target_filter.is_some_and(|name| target.name != name) {
-            continue;
+    if source.images {
+        if target_filter.is_none() {
+            images.push(json!({
+                "target": "source",
+                "reference": format!(
+                    "{}/{}:{version}",
+                    source.registry.trim_end_matches('/'),
+                    source.repository
+                ),
+                "state": "source",
+                "digest": null,
+            }));
         }
-        let detail = by_target.get(&target.name);
-        images.push(json!({
-            "target": target.name,
-            "reference": format!(
-                "{}/{}:{version}",
-                target.registry.trim_end_matches('/'),
-                target.repository_for(source)
-            ),
-            "state": detail.map(|detail| detail.state.clone()),
-            "digest": detail.and_then(|detail| detail.target_digest.clone()),
-        }));
+        for target in &config.targets {
+            if target_filter.is_some_and(|name| target.name != name) {
+                continue;
+            }
+            let detail = by_target.get(&target.name);
+            images.push(json!({
+                "target": target.name,
+                "reference": format!(
+                    "{}/{}:{version}",
+                    target.image_registry().trim_end_matches('/'),
+                    target.repository_for(source)
+                ),
+                "state": detail.map(|detail| detail.state.clone()),
+                "digest": detail.and_then(|detail| detail.target_digest.clone()),
+            }));
+        }
     }
 
     let objects = match state.ledger.objects(&component, Some(&version)).await {
@@ -968,7 +1330,7 @@ async fn component_downloads_response(
         match config.storage(&object.storage) {
             Some(storage) => match ObjectStore::from_storage(storage) {
                 Ok(store) => {
-                    let url = store.presign_get(&object.key, expires);
+                    let url = store.presign_get(&storage.download_key(&object.key), expires);
                     entry["provider"] = json!(storage.kind);
                     entry["region"] = json!(storage.region);
                     entry["endpoint"] = json!(storage.public_endpoint());
@@ -1077,7 +1439,7 @@ async fn download_redirect_response(
         Err(err) => return server_error("storage_unavailable", &err.to_string()),
     };
     let expires = PRESIGN_TTL_SECS;
-    let url = store.presign_get(&object.key, expires);
+    let url = store.presign_get(&storage.download_key(&object.key), expires);
     (
         StatusCode::FOUND,
         [
@@ -1107,6 +1469,7 @@ fn source_json(source: &Source) -> serde_json::Value {
         "image": source.image(),
         "registry": source.registry,
         "repository": source.repository,
+        "images": source.images,
         "releases": source.releases,
         "storage": source.storage,
         "has_credentials": source.username.is_some(),
@@ -1481,31 +1844,18 @@ async fn api_status(State(state): State<AppState>) -> Response {
     let open = config.open.as_ref();
     let checked_at_ms = now_ms();
     let base_url = open.and_then(|open| open.base_url());
-    // 契约层目录是全集（云 × 大区）；当前部署配置的 target 覆盖/补充其实际落点。
+    // 契约层目录是全集（云 × 大区）；当前部署配置的 target 追加到枚举里。
     let mut targets: Vec<crate::openapi::TargetOption> = crate::targets::TARGET_CATALOG
         .iter()
         .map(|profile| crate::openapi::TargetOption {
             name: profile.id.to_string(),
-            hint: profile.hint.to_string(),
         })
         .collect();
     for target in &config.targets {
-        let hint = match &target.storage {
-            Some(storage) => {
-                format!("{} · {}/{}", target.registry, storage.kind, storage.region)
-            }
-            None => target.registry.clone(),
-        };
-        match targets.iter_mut().find(|item| item.name == target.name) {
-            Some(existing) => {
-                if existing.hint != hint {
-                    existing.hint = format!("{} · {}", existing.hint, hint);
-                }
-            }
-            None => targets.push(crate::openapi::TargetOption {
+        if !targets.iter().any(|item| item.name == target.name) {
+            targets.push(crate::openapi::TargetOption {
                 name: target.name.clone(),
-                hint,
-            }),
+            });
         }
     }
     let openapi =
@@ -1794,7 +2144,7 @@ mod tests {
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
-    use super::{AppState, open_router, parse_github_repo, router};
+    use super::{AppState, open_router, parse_github_repo, pick_channel_versions, router};
     use crate::config::Config;
     use crate::config_store::ConfigStore;
     use crate::credentials::{CredentialRuntime, tests as cred_tests};
@@ -1865,14 +2215,15 @@ namespace = "cloud"
         )
     }
 
-    async fn post_json(
+    async fn send_json(
         app: &axum::Router,
+        method: &str,
         uri: &str,
         bearer: Option<&str>,
         body: Value,
     ) -> (StatusCode, Value) {
         let mut builder = Request::builder()
-            .method("POST")
+            .method(method)
             .uri(uri)
             .header("content-type", "application/json");
         if let Some(token) = bearer {
@@ -1898,6 +2249,24 @@ namespace = "cloud"
         )
     }
 
+    async fn post_json(
+        app: &axum::Router,
+        uri: &str,
+        bearer: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        send_json(app, "POST", uri, bearer, body).await
+    }
+
+    async fn put_json(
+        app: &axum::Router,
+        uri: &str,
+        bearer: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        send_json(app, "PUT", uri, bearer, body).await
+    }
+
     async fn admin_app(tag: &str, token: &str, roles: &[&str]) -> axum::Router {
         let peer = cred_tests::peer(tag);
         cred_tests::register(&peer, cred_tests::entry(token, "tester", roles)).await;
@@ -1918,6 +2287,161 @@ namespace = "cloud"
         let (status, body) = get(&app, "/api/targets", Some("wcr-read")).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body["error"]["code"], "admin_role_required");
+    }
+
+    #[tokio::test]
+    async fn manual_sync_endpoints_are_admin_only_and_check_the_source() {
+        let app = admin_app("http-manual-sync", "wcr-admin", &["admin"]).await;
+        let (status, body) = post_json(
+            &app,
+            "/api/syncs",
+            Some("wcr-admin"),
+            json!({"component": "missing", "tag": "v1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "source_not_found");
+
+        let (status, body) = post_json(
+            &app,
+            "/api/sources/missing/packages/sync",
+            Some("wcr-admin"),
+            json!({"tag": "v1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "source_not_found");
+
+        let (status, _) = post_json(
+            &app,
+            "/api/syncs",
+            None,
+            json!({"component": "missing", "tag": "v1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    fn update_source_config() -> Config {
+        Config::parse_with(
+            r#"
+[server]
+token = "test-token"
+
+[[sources]]
+component = "wist-agent"
+registry = "ghcr.io"
+repository = "dayu-sec/wist-agent"
+username = "u"
+password = "p"
+
+[[sources]]
+component = "taken"
+registry = "ghcr.io"
+repository = "dayu-sec/taken"
+
+[[sources]]
+component = "custom"
+registry = "ghcr.io"
+repository = "dayu-sec/old"
+
+[[targets]]
+name = "txc-cn"
+registry = "example.invalid"
+namespace = "cloud"
+"#,
+            &EnvDict::new(),
+        )
+        .expect("config")
+    }
+
+    #[tokio::test]
+    async fn updating_a_source_can_rename_it_and_keeps_credentials() {
+        let app = app_with(update_source_config(), None);
+        let (status, body) = put_json(
+            &app,
+            "/api/sources/wist-agent",
+            Some("test-token"),
+            json!({
+                "component": "wist-agent2",
+                "repository": "dayu-sec/wist-agent2",
+                "images": false,
+                "storage": []
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["source"]["component"], "wist-agent2");
+        assert_eq!(body["source"]["repository"], "dayu-sec/wist-agent2");
+        assert_eq!(body["source"]["images"], false);
+        assert_eq!(body["source"]["has_credentials"], true);
+        assert!(
+            body["sources"]
+                .as_array()
+                .expect("sources")
+                .iter()
+                .all(|source| source["component"] != "wist-agent"),
+            "{body}"
+        );
+
+        let (status, body) = put_json(
+            &app,
+            "/api/sources/wist-agent",
+            Some("test-token"),
+            json!({"repository": "dayu-sec/wist-agent2"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "source_not_found");
+    }
+
+    #[tokio::test]
+    async fn updating_only_the_repository_follows_the_repo_name() {
+        let app = app_with(update_source_config(), None);
+        let (status, body) = put_json(
+            &app,
+            "/api/sources/wist-agent",
+            Some("test-token"),
+            json!({"repository": "dayu-sec/wist-agent-renamed"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["source"]["component"], "wist-agent-renamed");
+
+        // 自定义组件名不跟仓库最后一段绑定时，只改仓库不改名。
+        let (status, body) = put_json(
+            &app,
+            "/api/sources/custom",
+            Some("test-token"),
+            json!({"repository": "dayu-sec/custom-renamed"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["source"]["component"], "custom");
+    }
+
+    #[tokio::test]
+    async fn updating_a_source_rejects_conflicts_and_blank_names() {
+        let app = app_with(update_source_config(), None);
+        let (status, body) = put_json(
+            &app,
+            "/api/sources/custom",
+            Some("test-token"),
+            json!({"component": "taken"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "source_exists");
+
+        let (status, body) = put_json(
+            &app,
+            "/api/sources/custom",
+            Some("test-token"),
+            json!({"component": "   "}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_source");
     }
 
     #[tokio::test]
@@ -2548,9 +3072,9 @@ namespace = "cloud"
             json!(["txc-cn", "txc-hk", "ali-cn", "ali-hk", "aws-cn", "aws-hk"])
         );
         let description = target["description"].as_str().expect("description");
-        assert!(description.contains("txc-cn"), "{description}");
-        assert!(description.contains("腾讯云 · 大陆"), "{description}");
-        assert!(description.contains("example.invalid"), "{description}");
+        assert!(description.contains("目标端"), "{description}");
+        assert!(!description.contains("腾讯云"), "{description}");
+        assert!(!description.contains("example.invalid"), "{description}");
     }
 
     #[tokio::test]
@@ -2668,6 +3192,30 @@ repository = "dayu-sec/wist-field-api"
         assert_eq!(ok, results.len(), "{results:?}");
 
         open_app_handle.abort();
+    }
+
+    #[test]
+    fn artifacts_pick_at_most_three_versions_covering_channels() {
+        let ordered = vec![
+            "v0.62.2-alpha",
+            "v0.62.1-alpha",
+            "v0.61.0-beta",
+            "v0.60.0",
+            "v0.59.0",
+        ];
+        let picked = pick_channel_versions(&ordered, |tag| *tag);
+        assert_eq!(picked, vec!["v0.62.2-alpha", "v0.61.0-beta", "v0.60.0"]);
+
+        let all_alpha = vec![
+            "v0.62.2-alpha",
+            "v0.62.1-alpha",
+            "v0.62.0-alpha",
+            "v0.61.9-alpha",
+        ];
+        let picked = pick_channel_versions(&all_alpha, |tag| *tag);
+        assert_eq!(picked.len(), 3);
+        assert_eq!(picked[0], "v0.62.2-alpha");
+        assert_eq!(picked[2], "v0.62.0-alpha");
     }
 
     #[tokio::test]

@@ -142,12 +142,13 @@ async fn main() -> anyhow::Result<()> {
                 .source(&component)
                 .ok_or_else(|| anyhow::anyhow!("component {component} is not in [[sources]]"))?;
             let only = (!storage.is_empty()).then_some(storage);
-            let report = wist_hub_ctrl::packages::sync_tag(
+            let report = wist_hub_ctrl::packages::sync_tag_with_actor(
                 config.as_ref(),
                 ledger.as_ref(),
                 source,
                 &tag,
                 only.as_deref(),
+                "cli",
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&report)?);

@@ -14,8 +14,6 @@ pub struct TargetProfile {
     pub cloud: &'static str,
     /// `cn` = 中国大陆，`hk` = 中国香港；不细分城市。
     pub region: &'static str,
-    /// 文档里展示的默认落点提示（实际地址以 `[[targets]]` 为准）。
-    pub hint: &'static str,
 }
 
 pub const TARGET_CATALOG: &[TargetProfile] = &[
@@ -23,37 +21,31 @@ pub const TARGET_CATALOG: &[TargetProfile] = &[
         id: "txc-cn",
         cloud: "tencent",
         region: "cn",
-        hint: "腾讯云 · 大陆 · TCR + COS",
     },
     TargetProfile {
         id: "txc-hk",
         cloud: "tencent",
         region: "hk",
-        hint: "腾讯云 · 香港 · TCR + COS",
     },
     TargetProfile {
         id: "ali-cn",
         cloud: "aliyun",
         region: "cn",
-        hint: "阿里云 · 大陆 · ACR + OSS",
     },
     TargetProfile {
         id: "ali-hk",
         cloud: "aliyun",
         region: "hk",
-        hint: "阿里云 · 香港 · ACR + OSS",
     },
     TargetProfile {
         id: "aws-cn",
         cloud: "aws",
         region: "cn",
-        hint: "AWS · 大陆 · ECR（P2）",
     },
     TargetProfile {
         id: "aws-hk",
         cloud: "aws",
         region: "hk",
-        hint: "AWS · 香港 · ECR（P2）",
     },
 ];
 

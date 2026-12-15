@@ -46,10 +46,14 @@ impl From<reqwest::Error> for CosError {
 }
 
 pub struct Cos {
-    /// `https://<bucket>.cos.<region>.myqcloud.com`（测试时可用 `endpoint` 覆盖）。
+    /// 写入根：`https://<bucket>.cos.<region>.myqcloud.com`（测试时可用 `endpoint` 覆盖）。
     root: String,
-    /// 参与签名的 Host（含端口，若有）。
+    /// 写入 Host（含端口，若有）。
     host: String,
+    /// 开放下载（预签名）根；未配 `download_endpoint` 时与写入相同。
+    presign_root: String,
+    /// 开放下载 Host。
+    presign_host: String,
     secret_id: String,
     secret_key: String,
     http: reqwest::Client,
@@ -63,18 +67,24 @@ impl Cos {
         secret_key: &str,
         endpoint: Option<&str>,
     ) -> anyhow::Result<Self> {
-        let (root, host) = match endpoint.map(|value| value.trim_end_matches('/')) {
-            Some(endpoint) if !endpoint.is_empty() => {
-                let bare = endpoint
-                    .strip_prefix("https://")
-                    .or_else(|| endpoint.strip_prefix("http://"))
-                    .unwrap_or(endpoint);
-                (endpoint.to_string(), bare.to_string())
-            }
-            _ => {
-                let host = format!("{bucket}.cos.{region}.myqcloud.com");
-                (format!("https://{host}"), host)
-            }
+        Self::new_with_download(region, bucket, secret_id, secret_key, endpoint, None)
+    }
+
+    pub fn new_with_download(
+        region: &str,
+        bucket: &str,
+        secret_id: &str,
+        secret_key: &str,
+        endpoint: Option<&str>,
+        download_endpoint: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let (root, host) = endpoint_parts(region, bucket, endpoint);
+        let (presign_root, presign_host) = match download_endpoint
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(endpoint) => endpoint_parts(region, bucket, Some(endpoint)),
+            None => (root.clone(), host.clone()),
         };
         let http = reqwest::Client::builder()
             .user_agent(format!("wist-hub-ctrl/{}", env!("CARGO_PKG_VERSION")))
@@ -84,6 +94,8 @@ impl Cos {
         Ok(Self {
             root,
             host,
+            presign_root,
+            presign_host,
             secret_id: secret_id.to_string(),
             secret_key: secret_key.to_string(),
             http,
@@ -165,14 +177,14 @@ impl Cos {
         let header_list = "host";
         let http_string = format!(
             "get\n{path}\n\n{header_list}={}\n",
-            encode_component(&self.host)
+            encode_component(&self.presign_host)
         );
         let string_to_sign = format!("sha1\n{key_time}\n{}\n", sha1_hex(http_string.as_bytes()));
         let signature = hex(&hmac_sha1(sign_key.as_bytes(), string_to_sign.as_bytes()));
         format!(
             "{}{path}?q-sign-algorithm=sha1&q-ak={}&q-sign-time={key_time}&q-key-time={key_time}\
              &q-header-list={header_list}&q-url-param-list=&q-signature={signature}",
-            self.root, self.secret_id
+            self.presign_root, self.secret_id
         )
     }
 
@@ -214,6 +226,22 @@ impl Cos {
             code,
             path: format!("{} {path}", self.host),
             body,
+        }
+    }
+}
+
+fn endpoint_parts(region: &str, bucket: &str, endpoint: Option<&str>) -> (String, String) {
+    match endpoint.map(|value| value.trim_end_matches('/')) {
+        Some(endpoint) if !endpoint.is_empty() => {
+            let bare = endpoint
+                .strip_prefix("https://")
+                .or_else(|| endpoint.strip_prefix("http://"))
+                .unwrap_or(endpoint);
+            (endpoint.to_string(), bare.to_string())
+        }
+        _ => {
+            let host = format!("{bucket}.cos.{region}.myqcloud.com");
+            (format!("https://{host}"), host)
         }
     }
 }

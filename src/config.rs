@@ -58,6 +58,9 @@ pub struct Config {
     pub open: Option<OpenConfig>,
     #[serde(default)]
     pub sources: Vec<Source>,
+    /// 覆盖层里标记删除的源（重命名旧名字时落 tombstone，加载时过滤掉）。
+    #[serde(default)]
+    pub removed_sources: Vec<String>,
     #[serde(default)]
     pub targets: Vec<Target>,
 }
@@ -183,18 +186,27 @@ impl OpenConfig {
     }
 }
 
-/// 一个对象存储端点（P1：腾讯 COS / 阿里 OSS）。
+/// 一个对象存储端点（P1：腾讯 COS / 阿里 OSS；支持 S3 兼容端点）。
 ///
-/// 推荐作为 target 的子表使用：`[targets.storage]`，名称自动取 target 名；
-/// 顶层 `[[storage]]` 保留为全局/兼容写法。
+/// 推荐作为 target 的子表使用：`[targets.binary_packages]`（旧的 `[targets.storage]`
+/// 作为别名兼容），名称自动取 target 名；顶层 `[[storage]]` 保留为全局/兼容写法。
+///
+/// 现场配置只需关心两个地址：
+/// - `push_endpoint`：写入根地址（含 bucket 与 prefix）；
+/// - `down_endpoint`：开放下载根地址（含相同路径前缀）；空 = 与 `push_endpoint` 相同。
+///
+/// `kind` / `region` / `bucket` / `prefix` 从这两个 URL 推导；旧的扁平字段仍兼容。
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Storage {
     /// 顶层存储必填；target 子表可省略（归一化时取 target 名）。
     #[serde(default)]
     pub name: String,
-    /// `cos` / `oss`（P1）。
+    /// `cos` / `oss` / `s3`；配了 `push_endpoint` 时按 URL 推导。
+    #[serde(default)]
     pub kind: String,
+    #[serde(default)]
     pub region: String,
+    #[serde(default)]
     pub bucket: String,
     /// 对象 key 前缀；空 = 直接 `<component>/<version>/<file>`。
     #[serde(default)]
@@ -203,12 +215,157 @@ pub struct Storage {
     pub secret_id: Option<String>,
     #[serde(default)]
     pub secret_key: Option<String>,
-    /// 测试 / 私有化用：替代 `https://<bucket>.cos.<region>.myqcloud.com`。
+    /// 写入地址：`host/path`（不含协议），含 bucket 与 prefix。
+    /// 例：`<bucket>.s3.<region>.amazonaws.com/<prefix>`；
+    /// 自定义 S3 端点用 path-style：`<endpoint>/<bucket>/<prefix>`。
+    /// 协议由实现决定（固定 `https`）。
+    #[serde(default, alias = "write_url")]
+    pub push_endpoint: Option<String>,
+    /// 开放下载根地址（`host/path`，预签名 URL 基于它）；空 = 与 `push_endpoint` 相同。
+    #[serde(default, alias = "read_url")]
+    pub down_endpoint: Option<String>,
+    /// 旧写法 / 高级覆盖：写入 base endpoint（不含 bucket / prefix）。
     #[serde(default)]
     pub endpoint: Option<String>,
+    /// 旧写法 / 高级覆盖：下载 base endpoint（不含 bucket / prefix）。
+    #[serde(default)]
+    pub download_endpoint: Option<String>,
+    /// 由 `down_endpoint` 解析出的读取侧字段（可不同于写入桶/地域）。
+    #[serde(skip)]
+    pub download_kind: String,
+    #[serde(skip)]
+    pub download_region: String,
+    #[serde(skip)]
+    pub download_bucket: String,
+    /// 由 `down_endpoint` 解析出的读取路径前缀；空 = 沿用 `prefix`。
+    #[serde(skip)]
+    pub download_prefix: String,
+    /// 由 `down_endpoint` 解析出的 path-style 判定（S3 预签名用）。
+    #[serde(skip)]
+    pub download_path_style: Option<bool>,
 }
 
 impl Storage {
+    /// 把 `push_endpoint` / `down_endpoint` 解析成内部字段；旧写法不动。
+    fn normalize(&mut self) -> anyhow::Result<()> {
+        let write_raw = self
+            .push_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let Some(write_raw) = write_raw else {
+            return Ok(());
+        };
+        let parsed = parse_storage_url(
+            &write_raw,
+            UrlHints {
+                kind: self.kind.trim(),
+                region: self.region.trim(),
+                bucket: self.bucket.trim(),
+            },
+        )
+        .map_err(|err| {
+            anyhow::anyhow!("storage {}: push_endpoint {write_raw:?}: {err}", self.name)
+        })?;
+        self.kind = parsed.kind;
+        self.region = parsed.region;
+        self.bucket = parsed.bucket;
+        self.prefix = parsed.prefix;
+        self.endpoint = Some(parsed.root);
+
+        let read_raw = self
+            .down_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        if let Some(read_raw) = read_raw {
+            let parsed_read = parse_storage_url(
+                &read_raw,
+                UrlHints {
+                    kind: &self.kind,
+                    region: &self.region,
+                    bucket: &self.bucket,
+                },
+            )
+            .map_err(|err| {
+                anyhow::anyhow!("storage {}: down_endpoint {read_raw:?}: {err}", self.name)
+            })?;
+            if !parsed_read.kind.is_empty() && parsed_read.kind != self.kind {
+                anyhow::bail!(
+                    "storage {}: down_endpoint provider {:?} differs from push_endpoint provider {:?}",
+                    self.name,
+                    parsed_read.kind,
+                    self.kind
+                );
+            }
+            self.download_kind = parsed_read.kind;
+            self.download_region = parsed_read.region;
+            self.download_bucket = parsed_read.bucket;
+            self.download_endpoint = Some(parsed_read.root);
+            self.download_prefix = if parsed_read.prefix.is_empty() {
+                self.prefix.clone()
+            } else {
+                parsed_read.prefix
+            };
+            self.download_path_style = Some(parsed_read.path_style);
+        } else {
+            self.download_kind.clear();
+            self.download_region.clear();
+            self.download_bucket.clear();
+            self.download_endpoint = None;
+            self.download_prefix.clear();
+            self.download_path_style = None;
+        }
+        Ok(())
+    }
+
+    /// 读取侧桶；没配 `down_endpoint` 时与写入桶相同。
+    pub fn read_bucket(&self) -> &str {
+        if self.download_bucket.is_empty() {
+            &self.bucket
+        } else {
+            &self.download_bucket
+        }
+    }
+
+    /// 读取侧地域；没配 `down_endpoint` 时与写入地域相同。
+    pub fn read_region(&self) -> &str {
+        if self.download_region.is_empty() {
+            &self.region
+        } else {
+            &self.download_region
+        }
+    }
+
+    /// 读取侧前缀；没配 `down_endpoint` 时与写入前缀相同。
+    pub fn read_prefix(&self) -> &str {
+        if self.download_prefix.is_empty() {
+            &self.prefix
+        } else {
+            &self.download_prefix
+        }
+    }
+
+    /// 把账本里的写入对象 key 映射成读取侧 key（仅在读写前缀不同时改写）。
+    pub fn download_key(&self, key: &str) -> String {
+        let write_prefix = self.prefix.trim_matches('/');
+        let read_prefix = self.read_prefix().trim_matches('/');
+        if write_prefix == read_prefix {
+            return key.to_string();
+        }
+        let rest = key
+            .strip_prefix(write_prefix)
+            .map(|rest| rest.trim_start_matches('/'))
+            .unwrap_or(key);
+        if read_prefix.is_empty() {
+            rest.to_string()
+        } else {
+            format!("{read_prefix}/{rest}")
+        }
+    }
+
     /// 对象 key：`<prefix>/<component>/<version>/<file>`（prefix 为空时省略）。
     pub fn key(&self, component: &str, version: &str, file: &str) -> String {
         let prefix = self.prefix.trim_matches('/');
@@ -224,12 +381,19 @@ impl Storage {
     /// `endpoint` 显式配置时原样返回（测试 / 私有化端点）；否则按云推导：
     /// - COS：`https://<bucket>.cos.<region>.myqcloud.com`
     /// - OSS：`https://<bucket>.oss-<region>.aliyuncs.com`
+    /// - S3：`https://<bucket>.s3.<region>.amazonaws.com`（`cn-*` 用 `amazonaws.com.cn`）
     pub fn public_endpoint(&self) -> String {
         if let Some(endpoint) = self
-            .endpoint
+            .download_endpoint
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
         {
             return endpoint.trim_end_matches('/').to_string();
         }
@@ -242,6 +406,18 @@ impl Storage {
                     format!("oss-{}", self.region)
                 };
                 format!("https://{}.{}.aliyuncs.com", self.bucket, suffix)
+            }
+            "s3" => {
+                let region = match self.region.trim() {
+                    "" => "us-east-1",
+                    value => value,
+                };
+                let domain = if region.starts_with("cn-") {
+                    "amazonaws.com.cn"
+                } else {
+                    "amazonaws.com"
+                };
+                format!("https://{}.s3.{}.{}", self.bucket, region, domain)
             }
             _ => String::new(),
         }
@@ -343,15 +519,19 @@ pub struct LedgerConfig {
 pub struct Source {
     /// 组件名 = 目标仓库最后一段的来源，也 CLI 里 `--component` 的取值。
     pub component: String,
-    /// `ghcr.io`
+    /// `ghcr.io`；`images = false` 时可省略。
+    #[serde(default)]
     pub registry: String,
-    /// `dayu-sec/wist-field-api`
+    /// `dayu-sec/wist-field-api`（GitHub 仓库；同时用于镜像与 Release 包）
     pub repository: String,
     /// 私有包的凭据（Basic）。公开包可以省略。
     #[serde(default)]
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+    /// 是否有容器镜像（默认 true）；纯二进制项目可设 `images = false`。
+    #[serde(default = "default_true")]
+    pub images: bool,
     /// 同时同步该 tag 的 GitHub Release 资产（包 → 对象存储）。
     #[serde(default)]
     pub releases: bool,
@@ -380,12 +560,15 @@ impl Source {
     }
 }
 
-/// 一个分发目标（一朵云 / 一个私有 Harbor）。
+/// target 下的「Docker 镜像」配置（`[targets.docker_images]`）。
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct Target {
-    pub name: String,
-    /// `dy-sec.tencentcloudcr.com`
-    pub registry: String,
+pub struct DockerImages {
+    /// 推送/同步用的镜像服务地址：`dy-sec.tencentcloudcr.com`。
+    #[serde(alias = "registry")]
+    pub push_registry: String,
+    /// 开放下载返回的镜像服务地址；空 = 与 `push_registry` 相同。
+    #[serde(default, alias = "download_registry")]
+    pub down_registry: Option<String>,
     /// `cloud`（TCR）/ `<project>`（Harbor）；留空表示目标仓库名与源相同。
     #[serde(default)]
     pub namespace: Option<String>,
@@ -393,9 +576,6 @@ pub struct Target {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
-    /// 该云配套的对象存储（腾讯 S3 = COS，阿里 S3 = OSS）。
-    #[serde(default)]
-    pub storage: Option<Storage>,
     /// 自签证书的 CA（PEM）。与 `insecure` 二选一。
     #[serde(default)]
     pub ca_file: Option<String>,
@@ -407,11 +587,52 @@ pub struct Target {
     pub concurrency: usize,
 }
 
+/// 一个分发目标（一朵云 / 一个私有 Harbor）。
+///
+/// 推荐结构：`[targets.docker_images]` 与 `[targets.binary_packages]` 并列；
+/// 旧版扁平写法（registry 直接放 target 下 / `[targets.storage]`）继续兼容。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Target {
+    pub name: String,
+    /// Docker 镜像配置（推荐）；缺省时从旧的扁平字段读取。
+    #[serde(default)]
+    pub docker_images: Option<DockerImages>,
+    /// 二进制制品包的对象存储（推荐）；`storage` 是旧名字的别名。
+    #[serde(default, alias = "storage")]
+    pub binary_packages: Option<Storage>,
+    // ── 兼容旧版扁平字段（归一化后与 docker_images 互相同步）──
+    #[serde(default, alias = "push_registry")]
+    pub registry: String,
+    #[serde(default, alias = "down_registry")]
+    pub download_registry: Option<String>,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    #[serde(default)]
+    pub insecure: bool,
+    #[serde(default = "default_concurrency")]
+    pub concurrency: usize,
+}
+
 fn default_concurrency() -> usize {
     4
 }
 
 impl Target {
+    /// 下载面返回的镜像服务地址（`down_registry` 优先，空则用 `push_registry`）。
+    pub fn image_registry(&self) -> &str {
+        self.download_registry
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&self.registry)
+    }
+
     pub fn repository_for(&self, source: &Source) -> String {
         match self.namespace.as_deref().filter(|ns| !ns.is_empty()) {
             Some(namespace) => format!("{namespace}/{}", source.leaf()),
@@ -423,9 +644,11 @@ impl Target {
 impl Config {
     /// 读文件 + 从密钥文件/环境展开 `${...}` + 解析。
     ///
-    /// 除了主配置，还会合并主配置同级的 `<配置名>.d/*.toml`（运行期新增的源）。
-    /// 覆盖层只接受 `[[sources]]`：它是 `wist-hub-web` 写出来的，不碰主配置、
-    /// 不把凭据写进主文件。
+    /// 除了主配置，还会合并主配置同级的 `<配置名>.d/*.toml`：
+    /// - `[[sources]]`：`wist-hub-web`「添加源」写出的运行期增量；
+    /// - `[[targets]]` / `[[storage]]`：现场维护的目标/存储数据
+    ///   （例如 `wist-hub-ctrl.d/targets.toml`）。这类文件由 localize 只做
+    ///   一次性种子，之后升级不覆盖，主配置模板也不再渲染它们。
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let dict = secret_dict()?;
         let raw = std::fs::read_to_string(path)
@@ -439,17 +662,40 @@ impl Config {
                 .filter_map(|entry| entry.ok().map(|entry| entry.path()))
                 .filter(|file| file.extension().is_some_and(|ext| ext == "toml"))
                 .collect();
-            files.sort();
+            // `sources.toml` 先读，其余单组件覆盖文件后读（同名组件后写覆盖前写）。
+            files.sort_by(|left, right| {
+                let rank = |path: &PathBuf| {
+                    usize::from(path.file_name().is_none_or(|name| name != "sources.toml"))
+                };
+                rank(left).cmp(&rank(right)).then_with(|| left.cmp(right))
+            });
             for file in files {
                 let raw = std::fs::read_to_string(&file)
                     .map_err(|err| anyhow::anyhow!("read {}: {err}", file.display()))?;
                 let fragment = Self::parse_raw(&raw, &dict)
-                    .map_err(|err| anyhow::anyhow!("overlay source {}: {err}", file.display()))?;
-                config.sources.extend(fragment.sources);
+                    .map_err(|err| anyhow::anyhow!("overlay config {}: {err}", file.display()))?;
+                for source in fragment.sources {
+                    if let Some(existing) = config
+                        .sources
+                        .iter_mut()
+                        .find(|item| item.component == source.component)
+                    {
+                        *existing = source;
+                    } else {
+                        config.sources.push(source);
+                    }
+                }
+                if !fragment.removed_sources.is_empty() {
+                    config
+                        .sources
+                        .retain(|item| !fragment.removed_sources.contains(&item.component));
+                }
+                config.targets.extend(fragment.targets);
+                config.storage.extend(fragment.storage);
             }
         }
 
-        config.normalize();
+        config.normalize()?;
         config.validate()?;
         Ok(config)
     }
@@ -457,7 +703,7 @@ impl Config {
     /// 用给定字典展开并解析（测试，以及「配置内容来自别处」的场景）。
     pub fn parse_with(raw: &str, dict: &EnvDict) -> anyhow::Result<Self> {
         let mut config = Self::parse_raw(raw, dict)?;
-        config.normalize();
+        config.normalize()?;
         config.validate()?;
         Ok(config)
     }
@@ -484,13 +730,58 @@ impl Config {
         Ok(next)
     }
 
-    /// 归一化：target 子存储的 name 固定取 target 名。
-    fn normalize(&mut self) {
+    /// 运行期修改已有源（支持重命名：按 `original_component` 定位，再用 `source` 整体替换）。
+    pub fn with_updated_source(
+        &self,
+        original_component: &str,
+        source: Source,
+    ) -> anyhow::Result<Self> {
+        let mut next = self.clone();
+        let Some(index) = next
+            .sources
+            .iter()
+            .position(|item| item.component == original_component)
+        else {
+            anyhow::bail!("component {original_component} does not exist");
+        };
+        next.sources[index] = source;
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// 归一化：把新旧两种 target 写法收口成统一字段，并固定子存储名。
+    fn normalize(&mut self) -> anyhow::Result<()> {
+        for storage in &mut self.storage {
+            storage.normalize()?;
+        }
         for target in &mut self.targets {
-            if let Some(storage) = &mut target.storage {
+            if let Some(images) = &target.docker_images {
+                target.registry = images.push_registry.clone();
+                target.download_registry = images.down_registry.clone();
+                target.namespace = images.namespace.clone();
+                target.username = images.username.clone();
+                target.password = images.password.clone();
+                target.ca_file = images.ca_file.clone();
+                target.insecure = images.insecure;
+                target.concurrency = images.concurrency;
+            } else if !target.registry.trim().is_empty() {
+                target.docker_images = Some(DockerImages {
+                    push_registry: target.registry.clone(),
+                    down_registry: target.download_registry.clone(),
+                    namespace: target.namespace.clone(),
+                    username: target.username.clone(),
+                    password: target.password.clone(),
+                    ca_file: target.ca_file.clone(),
+                    insecure: target.insecure,
+                    concurrency: target.concurrency,
+                });
+            }
+            if let Some(storage) = &mut target.binary_packages {
                 storage.name = target.name.clone();
+                storage.normalize()?;
             }
         }
+        Ok(())
     }
 
     fn validate(&self) -> anyhow::Result<()> {
@@ -505,9 +796,9 @@ impl Config {
             Self::validate_storage(storage)?;
         }
         for target in &self.targets {
-            if let Some(storage) = &target.storage {
+            if let Some(storage) = &target.binary_packages {
                 if target.name.trim().is_empty() || storage.kind.trim().is_empty() {
-                    anyhow::bail!("target storage needs target name and kind");
+                    anyhow::bail!("target binary_packages needs target name and kind");
                 }
                 if !storage_names.insert(storage.name.clone()) {
                     anyhow::bail!("duplicate storage {}", storage.name);
@@ -519,10 +810,12 @@ impl Config {
         let mut components = BTreeSet::new();
         for source in &self.sources {
             if source.component.trim().is_empty()
-                || source.registry.trim().is_empty()
                 || source.repository.trim().is_empty()
+                || (source.images && source.registry.trim().is_empty())
             {
-                anyhow::bail!("[[sources]] needs component, registry and repository");
+                anyhow::bail!(
+                    "[[sources]] needs component, repository (and registry when images = true)"
+                );
             }
             if !components.insert(source.component.clone()) {
                 anyhow::bail!("duplicate component {}", source.component);
@@ -617,21 +910,24 @@ impl Config {
             .or_else(|| {
                 self.targets
                     .iter()
-                    .filter_map(|target| target.storage.as_ref())
+                    .filter_map(|target| target.binary_packages.as_ref())
                     .find(|storage| storage.name == name)
             })
     }
 
-    /// 所有对象存储：顶层 `[[storage]]` + 各 target 的 `[targets.storage]`。
+    /// 所有对象存储：顶层 `[[storage]]` + 各 target 的 `[targets.binary_packages]`。
     pub fn storages(&self) -> impl Iterator<Item = &Storage> {
         self.storage.iter().chain(
             self.targets
                 .iter()
-                .filter_map(|target| target.storage.as_ref()),
+                .filter_map(|target| target.binary_packages.as_ref()),
         )
     }
 
     fn validate_storage(storage: &Storage) -> anyhow::Result<()> {
+        if storage.kind.trim().is_empty() {
+            anyhow::bail!("storage {}: needs kind or push_endpoint", storage.name);
+        }
         match storage.kind.as_str() {
             kind @ ("cos" | "oss") => {
                 if storage.region.trim().is_empty() || storage.bucket.trim().is_empty() {
@@ -646,13 +942,209 @@ impl Config {
                     );
                 }
             }
+            "s3" => {
+                if storage.bucket.trim().is_empty() {
+                    anyhow::bail!("storage {}: s3 needs bucket", storage.name);
+                }
+                if storage.secret_id.as_deref().unwrap_or("").is_empty()
+                    || storage.secret_key.as_deref().unwrap_or("").is_empty()
+                {
+                    anyhow::bail!(
+                        "storage {}: s3 needs secret_id and secret_key",
+                        storage.name
+                    );
+                }
+            }
             other => anyhow::bail!(
-                "storage {}: unsupported kind {other} (P1 supports cos and oss)",
+                "storage {}: unsupported kind {other} (supports cos, oss and s3)",
                 storage.name
             ),
         }
         Ok(())
     }
+}
+
+struct UrlHints<'a> {
+    kind: &'a str,
+    region: &'a str,
+    bucket: &'a str,
+}
+
+struct ParsedStorageUrl {
+    kind: String,
+    region: String,
+    bucket: String,
+    prefix: String,
+    root: String,
+    path_style: bool,
+}
+
+/// 解析对象根地址（`host[/path]`，协议由实现固定使用 `https`）。
+///
+/// 已知云域名（COS / OSS / AWS S3）从 host 推导 bucket 与 region；
+/// 其它 endpoint 按 S3 path-style 解释：首段是 bucket，其余是 prefix；
+/// 给了 bucket hint（down_endpoint）时也接受自定义虚拟主机 + 仅 prefix 的路径。
+fn parse_storage_url(raw: &str, hints: UrlHints<'_>) -> anyhow::Result<ParsedStorageUrl> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        anyhow::bail!("empty endpoint");
+    }
+    // 协议属于实现细节：配置里只写 host/path，就算带了 scheme 也忽略，固定走 https。
+    let rest = raw.split_once("://").map(|(_, rest)| rest).unwrap_or(raw);
+    if rest.is_empty() {
+        anyhow::bail!("missing host");
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, tail)) => (authority, format!("/{tail}")),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() {
+        anyhow::bail!("missing host");
+    }
+    let root = format!("https://{authority}");
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or(authority)
+        .to_ascii_lowercase();
+    let prefix_from_path = path.trim_matches('/').to_string();
+    let labels: Vec<&str> = host.split('.').collect();
+
+    // 腾讯 COS：<bucket>.cos.<region>.myqcloud.com
+    if host.ends_with(".myqcloud.com")
+        && let Some(index) = labels.iter().position(|label| *label == "cos")
+    {
+        if index == 0 {
+            anyhow::bail!("COS url must put bucket in host: <bucket>.cos.<region>.myqcloud.com");
+        }
+        let bucket = labels[..index].join(".");
+        let region = labels
+            .get(index + 1)
+            .filter(|label| !label.starts_with("myqcloud"))
+            .copied()
+            .unwrap_or_default();
+        if region.is_empty() {
+            anyhow::bail!(
+                "COS url is missing region (expected <bucket>.cos.<region>.myqcloud.com)"
+            );
+        }
+        return Ok(ParsedStorageUrl {
+            kind: "cos".to_string(),
+            region: region.to_string(),
+            bucket,
+            prefix: prefix_from_path,
+            root,
+            path_style: false,
+        });
+    }
+
+    // 阿里 OSS：<bucket>.oss-<region>.aliyuncs.com
+    if host.ends_with(".aliyuncs.com")
+        && let Some(index) = labels.iter().position(|label| label.starts_with("oss-"))
+    {
+        if index == 0 {
+            anyhow::bail!("OSS url must put bucket in host: <bucket>.oss-<region>.aliyuncs.com");
+        }
+        let bucket = labels[..index].join(".");
+        let region = labels[index]
+            .trim_start_matches("oss-")
+            .trim_end_matches("-internal")
+            .to_string();
+        if region.is_empty() {
+            anyhow::bail!(
+                "OSS url is missing region (expected <bucket>.oss-<region>.aliyuncs.com)"
+            );
+        }
+        return Ok(ParsedStorageUrl {
+            kind: "oss".to_string(),
+            region,
+            bucket,
+            prefix: prefix_from_path,
+            root,
+            path_style: false,
+        });
+    }
+
+    // AWS S3：<bucket>.s3.<region>.amazonaws.com 或 s3.<region>.amazonaws.com/<bucket>
+    if (host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn"))
+        && let Some(index) = labels.iter().position(|label| *label == "s3")
+    {
+        let region = labels[index + 1..]
+            .iter()
+            .find(|label| !label.starts_with("amazonaws") && !label.starts_with("dualstack"))
+            .copied()
+            .unwrap_or("us-east-1")
+            .to_string();
+        if index == 0 {
+            if prefix_from_path.is_empty() {
+                anyhow::bail!("S3 path-style url requires /<bucket>[/<prefix>]");
+            }
+            let (bucket, prefix) = match prefix_from_path.split_once('/') {
+                Some((bucket, rest)) => (bucket.to_string(), rest.trim_matches('/').to_string()),
+                None => (prefix_from_path, String::new()),
+            };
+            return Ok(ParsedStorageUrl {
+                kind: "s3".to_string(),
+                region,
+                bucket,
+                prefix,
+                root,
+                path_style: true,
+            });
+        }
+        return Ok(ParsedStorageUrl {
+            kind: "s3".to_string(),
+            region,
+            bucket: labels[..index].join("."),
+            prefix: prefix_from_path,
+            root,
+            path_style: false,
+        });
+    }
+
+    // 其它 endpoint：S3 兼容（MinIO 等）。
+    let kind = if !hints.kind.is_empty() {
+        hints.kind.to_string()
+    } else {
+        "s3".to_string()
+    };
+    let region = if !hints.region.is_empty() {
+        hints.region.to_string()
+    } else {
+        "us-east-1".to_string()
+    };
+    let (bucket, prefix, path_style) = if !hints.bucket.is_empty() {
+        if prefix_from_path.is_empty() {
+            (hints.bucket.to_string(), String::new(), false)
+        } else {
+            let (first, rest) = match prefix_from_path.split_once('/') {
+                Some((first, rest)) => (first, rest.trim_matches('/').to_string()),
+                None => (prefix_from_path.as_str(), String::new()),
+            };
+            if first == hints.bucket {
+                (hints.bucket.to_string(), rest, true)
+            } else {
+                (hints.bucket.to_string(), prefix_from_path.clone(), false)
+            }
+        }
+    } else {
+        if prefix_from_path.is_empty() {
+            anyhow::bail!("custom endpoint requires /<bucket>[/<prefix>] in url");
+        }
+        let (bucket, prefix) = match prefix_from_path.split_once('/') {
+            Some((bucket, rest)) => (bucket.to_string(), rest.trim_matches('/').to_string()),
+            None => (prefix_from_path, String::new()),
+        };
+        (bucket, prefix, true)
+    };
+    Ok(ParsedStorageUrl {
+        kind,
+        region,
+        bucket,
+        prefix,
+        root,
+        path_style,
+    })
 }
 
 /// 密钥字典：先读密钥文件，再用进程环境变量覆盖（环境优先，与 evidence 同口径）。
@@ -825,10 +1317,303 @@ secret_key = "secret"
     }
 
     #[test]
+    fn s3_storage_uses_the_same_credentials_and_key_layout() {
+        let raw = with_storage(sample())
+            .replace(r#"kind = "cos""#, r#"kind = "s3""#)
+            .replace("name = \"tx-cos\"", "name = \"s3-binaries\"")
+            .replace("region = \"ap-hongkong\"", "region = \"ap-east-1\"");
+        let config = Config::parse_with(&raw, &EnvDict::new()).expect("config");
+        let storage = config.storage("s3-binaries").expect("storage");
+        assert_eq!(storage.kind, "s3");
+        assert_eq!(
+            storage.key("demo", "v1.2.3", "agent.tar.gz"),
+            "wist-hub/demo/v1.2.3/agent.tar.gz"
+        );
+        assert_eq!(
+            storage.public_endpoint(),
+            "https://github-1347593047.s3.ap-east-1.amazonaws.com"
+        );
+    }
+
+    #[test]
+    fn public_endpoint_prefers_the_download_endpoint() {
+        let raw = with_storage(sample())
+            .replace(r#"kind = "cos""#, r#"kind = "s3""#)
+            .replace(
+                "secret_key = \"secret\"",
+                "secret_key = \"secret\"\ndownload_endpoint = \"https://dl.example.com\"",
+            );
+        let config = Config::parse_with(&raw, &EnvDict::new()).expect("config");
+        let storage = config.storage("tx-cos").expect("storage");
+        assert_eq!(storage.public_endpoint(), "https://dl.example.com");
+    }
+
+    #[test]
+    fn target_image_registry_can_differ_from_push_registry() {
+        let raw = sample().replace(
+            "namespace = \"cloud\"",
+            "namespace = \"cloud\"\ndown_registry = \"pull.example.com\"",
+        );
+        let config = Config::parse_with(&raw, &EnvDict::new()).expect("config");
+        let target = config.target("tcr").expect("target");
+        assert_eq!(target.registry, "dy-sec.tencentcloudcr.com");
+        assert_eq!(target.image_registry(), "pull.example.com");
+    }
+
+    #[test]
     fn an_unknown_storage_kind_is_rejected() {
-        let raw = with_storage(sample()).replace(r#"kind = "cos""#, r#"kind = "s3""#);
+        let raw = with_storage(sample()).replace(r#"kind = "cos""#, r#"kind = "gcs""#);
         let err = Config::parse_with(&raw, &EnvDict::new()).unwrap_err();
-        assert!(err.to_string().contains("P1 supports cos and oss"), "{err}");
+        assert!(
+            err.to_string().contains("supports cos, oss and s3"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn target_declares_docker_images_and_binary_packages_as_siblings() {
+        let raw = r#"
+[server]
+token = "t"
+
+[[sources]]
+component = "demo"
+registry = "ghcr.io"
+repository = "dayu-sec/demo"
+
+[[targets]]
+name = "txc-cn"
+
+[targets.docker_images]
+push_registry = "push.example.com"
+down_registry = "pull.example.com"
+namespace = "cloud"
+
+[targets.binary_packages]
+kind = "s3"
+endpoint = "https://s3.internal:9000"
+download_endpoint = "https://dl.example.com"
+region = "ap-east-1"
+bucket = "wist-hub-binaries"
+prefix = "wist-hub"
+secret_id = "ak"
+secret_key = "sk"
+"#;
+        let config = Config::parse_with(raw, &EnvDict::new()).expect("config");
+        let target = config.target("txc-cn").expect("target");
+        assert_eq!(target.registry, "push.example.com");
+        assert_eq!(target.image_registry(), "pull.example.com");
+        assert_eq!(target.namespace.as_deref(), Some("cloud"));
+        let storage = config.storage("txc-cn").expect("binary packages storage");
+        assert_eq!(storage.kind, "s3");
+        assert_eq!(storage.public_endpoint(), "https://dl.example.com");
+    }
+
+    #[test]
+    fn targets_overlay_file_is_merged_on_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-hub-config-overlay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let overlay = dir.join("wist-hub-ctrl.d");
+        std::fs::create_dir_all(&overlay).expect("overlay dir");
+        let config_path = dir.join("wist-hub-ctrl.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[server]
+token = "t"
+
+[[sources]]
+component = "demo"
+registry = "ghcr.io"
+repository = "dayu-sec/demo"
+"#,
+        )
+        .expect("write main config");
+        std::fs::write(
+            overlay.join("targets.toml"),
+            r#"
+[[targets]]
+name = "txc-cn"
+
+[targets.docker_images]
+registry = "push.example.com"
+download_registry = "pull.example.com"
+namespace = "cloud"
+
+[targets.binary_packages]
+kind = "s3"
+endpoint = "https://s3.internal:9000"
+download_endpoint = "https://dl.example.com"
+region = "ap-east-1"
+bucket = "wist-hub-binaries"
+prefix = "wist-hub"
+secret_id = "ak"
+secret_key = "sk"
+"#,
+        )
+        .expect("write targets overlay");
+
+        let config = Config::load(&config_path).expect("load config");
+        assert!(config.source("demo").is_some());
+        let target = config.target("txc-cn").expect("target from overlay");
+        assert_eq!(target.registry, "push.example.com");
+        assert_eq!(target.image_registry(), "pull.example.com");
+        let storage = config.storage("txc-cn").expect("binary packages storage");
+        assert_eq!(storage.kind, "s3");
+        assert_eq!(storage.public_endpoint(), "https://dl.example.com");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn target_binary_packages_can_be_declared_with_push_and_down_endpoints() {
+        let raw = r#"
+[server]
+token = "t"
+
+[[sources]]
+component = "demo"
+registry = "ghcr.io"
+repository = "dayu-sec/demo"
+
+[[targets]]
+name = "txc-cn"
+registry = "push.example.com"
+
+[targets.binary_packages]
+push_endpoint = "https://wist-hub-binaries.s3.ap-east-1.amazonaws.com/wist-hub"
+down_endpoint = "https://dl.example.com/files"
+secret_id = "ak"
+secret_key = "sk"
+"#;
+        let config = Config::parse_with(raw, &EnvDict::new()).expect("config");
+        let storage = config.storage("txc-cn").expect("storage");
+        assert_eq!(storage.kind, "s3");
+        assert_eq!(storage.region, "ap-east-1");
+        assert_eq!(storage.bucket, "wist-hub-binaries");
+        assert_eq!(storage.prefix, "wist-hub");
+        assert_eq!(storage.public_endpoint(), "https://dl.example.com");
+        assert_eq!(
+            storage.download_key("wist-hub/demo/v1/a.tar.gz"),
+            "files/demo/v1/a.tar.gz"
+        );
+        assert_eq!(storage.download_path_style, Some(false));
+    }
+
+    #[test]
+    fn a_source_can_disable_images_for_binary_only_repos() {
+        let config = Config::parse_with(
+            r#"
+[github]
+token = "t"
+
+[[storage]]
+name = "binaries"
+kind = "s3"
+bucket = "b"
+secret_id = "a"
+secret_key = "b"
+
+[[sources]]
+component = "wist-agentd"
+repository = "dayu-sec/wist-agentd"
+images = false
+releases = true
+"#,
+            &EnvDict::new(),
+        )
+        .expect("config");
+        let source = config.source("wist-agentd").expect("source");
+        assert!(!source.images);
+        assert!(source.releases);
+        assert_eq!(source.registry, "");
+    }
+
+    #[test]
+    fn read_endpoint_may_point_to_another_bucket_and_region() {
+        let raw = r#"
+[[targets]]
+name = "txc-cn"
+
+[targets.docker_images]
+push_registry = "dy-sec.tencentcloudcr.com"
+
+[targets.binary_packages]
+push_endpoint = "github-1347593047.cos.ap-hongkong.myqcloud.com/wist-hub"
+down_endpoint = "https://wist-1347593047.cos.ap-guangzhou.myqcloud.com/wist-hub"
+secret_id = "ak"
+secret_key = "sk"
+"#;
+        let config = Config::parse_with(raw, &EnvDict::new()).expect("config");
+        let storage = config.storage("txc-cn").expect("storage");
+        assert_eq!(storage.kind, "cos");
+        assert_eq!(storage.region, "ap-hongkong");
+        assert_eq!(storage.bucket, "github-1347593047");
+        assert_eq!(storage.prefix, "wist-hub");
+        assert_eq!(storage.read_bucket(), "wist-1347593047");
+        assert_eq!(storage.read_region(), "ap-guangzhou");
+        assert_eq!(
+            storage.public_endpoint(),
+            "https://wist-1347593047.cos.ap-guangzhou.myqcloud.com"
+        );
+        assert_eq!(
+            storage.download_key("wist-hub/demo/v1/a.tar.gz"),
+            "wist-hub/demo/v1/a.tar.gz"
+        );
+    }
+
+    #[test]
+    fn object_storage_urls_derive_provider_bucket_and_region() {
+        let cases = [
+            (
+                "https://wist-1347593047.cos.ap-guangzhou.myqcloud.com/wist-hub",
+                "cos",
+                "ap-guangzhou",
+                "wist-1347593047",
+                "https://wist-1347593047.cos.ap-guangzhou.myqcloud.com",
+            ),
+            (
+                "https://wist-hub-artifacts.oss-cn-hongkong.aliyuncs.com/wist-hub",
+                "oss",
+                "cn-hongkong",
+                "wist-hub-artifacts",
+                "https://wist-hub-artifacts.oss-cn-hongkong.aliyuncs.com",
+            ),
+            (
+                "https://minio.example.com/wist-hub-binaries/wist-hub",
+                "s3",
+                "us-east-1",
+                "wist-hub-binaries",
+                "https://minio.example.com",
+            ),
+        ];
+        for (url, kind, region, bucket, endpoint) in cases {
+            let raw = format!(
+                r#"
+[[targets]]
+name = "t"
+registry = "push.example.com"
+
+[targets.binary_packages]
+push_endpoint = "{url}"
+secret_id = "ak"
+secret_key = "sk"
+"#
+            );
+            let config = Config::parse_with(&raw, &EnvDict::new()).expect(url);
+            let storage = config.storage("t").expect("storage");
+            assert_eq!(storage.kind, kind, "{url}");
+            assert_eq!(storage.region, region, "{url}");
+            assert_eq!(storage.bucket, bucket, "{url}");
+            assert_eq!(storage.prefix, "wist-hub", "{url}");
+            assert_eq!(storage.public_endpoint(), endpoint, "{url}");
+        }
     }
 
     #[test]

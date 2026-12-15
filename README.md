@@ -65,6 +65,7 @@ ctrl 自动推导：
 |---|---|
 | `component` | 仓库名（`wist-field-api`） |
 | `registry` / `repository` | `ghcr.io` / `owner/repo` |
+| `images` | 是否有容器镜像（默认 `true`）；纯二进制项目设 `images = false`，只同步 Release 包 |
 | `releases` | 配了 `[github] token` + 至少一个 target storage 时自动开；否则只同步镜像并在 `notes` 里说明 |
 | `storage` | 省略 = 全部 |
 
@@ -74,8 +75,8 @@ ctrl 自动推导：
 
 源详情页用 `GET /api/sources/{component}/artifacts` 做 best-effort 探测：
 
-- 镜像：源 registry 的 `tags/list`，按 semver 排序后取最新 30 个；
-- 包：GitHub Releases（最近 10 个）及其 assets；
+- 镜像：源 registry 的 `tags/list`，按 semver 排序后按 alpha / beta / stable 通道挑，最多 3 个版本；
+- 包：GitHub Releases/assets，同样按通道挑，最多 3 个版本（探测最近 30 个）；
 - 两边独立失败，错误写进各自的 `error` / `release_error`，不影响另一个；
 - 只读，不触发同步、不写账本。
 
@@ -136,8 +137,11 @@ GET /api/storages
 - 推荐挂在 target 下：`target` 是所属云，`name` 默认等于 target 名；顶层 `[[storage]]` 的
   `target` 为 `null`（兼容写法）。
 
-- `endpoint` / `bucket` / `prefix` 是**地址**；`endpoint` 默认按云推导
-  （COS：`https://<bucket>.cos.<region>.myqcloud.com`，OSS：`https://<bucket>.oss-<region>.aliyuncs.com`）。
+- 配置只需关心两个对象根地址：`push_endpoint`（写入，含 bucket 与 prefix）与 `down_endpoint`
+  （开放下载，空 = 同 `push_endpoint`）。地址只写 `host/path`，协议由实现固定使用 `https`；
+  `down_endpoint` 可以指向另一个桶 / 地域（跨地域复制后只读），预签名按读取侧自己的 bucket / region 签；
+  `kind` / `region` / `bucket` / `prefix` 从 URL 推导（AWS S3 / COS / OSS 虚拟主机地址，
+  或自定义 S3 端点的 path-style `<endpoint>/<bucket>/<prefix>`）。旧的分字段写法仍兼容。
 - **访问令牌是 `packages[].access_token`**：一个短期的预签名 URL（`access_token_type = "presigned_url"`），
   `url` 是同一个值；过期时间见 `expires_at`。
 - **不下发 `secret_id` / `secret_key`**。需要长期 AK/SK 的客户端，请在云上单独申请只读凭据；
@@ -347,12 +351,15 @@ storage = ["txc-cn", "ali-cn"]   # 选 target 的包存储；省略 = 全部 tar
 # 腾讯云 target：镜像去 TCR，包落 COS
 [[targets]]
 name = "txc-cn"
-registry = "dy-sec.tencentcloudcr.com"
+
+[targets.docker_images]
+push_registry = "dy-sec.tencentcloudcr.com"
+down_registry = ""
 namespace = "cloud"
 username = "${SEC_TCR_USERNAME}"
 password = "${SEC_TCR_PASSWORD}"
 
-[targets.storage]
+[targets.binary_packages]
 kind = "cos"
 region = "ap-guangzhou"
 bucket = "wist-1347593047"
@@ -363,12 +370,13 @@ secret_key = "${SEC_TX_COS_SECRET_KEY}"
 # 阿里云 target：镜像去 ACR，包落 OSS
 # [[targets]]
 # name = "ali-cn"
-# registry = "cn-hangzhou.cr.aliyuncs.com"
+# push_registry = "cn-hangzhou.cr.aliyuncs.com"
+# down_registry = ""
 # namespace = "dayu"
 # username = "${SEC_ACR_USERNAME}"
 # password = "${SEC_ACR_PASSWORD}"
 #
-# [targets.storage]
+# [targets.binary_packages]
 # kind = "oss"
 # region = "cn-hangzhou"
 # bucket = "wist-hub-artifacts"

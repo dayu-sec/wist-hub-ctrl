@@ -77,6 +77,9 @@ pub async fn run(
     let source = config
         .source(&request.component)
         .ok_or_else(|| anyhow!("component {} is not in [[sources]]", request.component))?;
+    if !source.images {
+        anyhow::bail!("source {} has no image (images = false)", source.component);
+    }
 
     let source_registry = source_registry(source)?;
     let root = match source_registry
