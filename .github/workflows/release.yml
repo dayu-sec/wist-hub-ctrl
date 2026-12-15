@@ -20,11 +20,14 @@ jobs:
           TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
           TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
         run: |
-          if [ -n "${TCR_USERNAME}" ] && [ -n "${TCR_PASSWORD}" ]; then
-            echo "tcr=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "tcr=false" >> "$GITHUB_OUTPUT"
-          fi
+          # 暂时屏蔽 wist-hub-* 的 TCR 同步：即使配了 secrets 也整段跳过。
+          # 恢复时改回下面按 secrets 判断的逻辑：
+          # if [ -n "${TCR_USERNAME}" ] && [ -n "${TCR_PASSWORD}" ]; then
+          #   echo "tcr=true" >> "$GITHUB_OUTPUT"
+          # else
+          #   echo "tcr=false" >> "$GITHUB_OUTPUT"
+          # fi
+          echo "tcr=false" >> "$GITHUB_OUTPUT"
 
   # 1. 按平台**原生**编译二进制，产出 tarball（直接下载 + 供 Docker 镜像用）。
   #
