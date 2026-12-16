@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use crate::config::{Config, Source, overlay_dir};
+use crate::config::{Config, Source, SourceGroup, overlay_dir};
 
 #[derive(Debug)]
 pub enum SourceAddError {
@@ -132,6 +132,60 @@ impl ConfigStore {
         Ok(next)
     }
 
+    /// 新建一个源分组：校验 → 写 `groups.toml` → 替换内存快照。
+    pub fn add_group(&self, name: &str, description: &str) -> Result<Arc<Config>, SourceAddError> {
+        let name = name.trim();
+        validate_group_name(name)?;
+        let mut guard = self.current.write().expect("config store poisoned");
+        let config = (**guard).clone();
+        if config.groups.iter().any(|group| group.name == name) {
+            return Err(SourceAddError::Conflict(format!(
+                "group {name} already exists"
+            )));
+        }
+        let next = config
+            .with_added_group(name, description)
+            .map_err(|err| SourceAddError::Invalid(err.to_string()))?;
+
+        if let Some(path) = &self.path {
+            persist_groups(path, &next.groups)
+                .map_err(|err| SourceAddError::Persist(format!("write overlay: {err}")))?;
+        }
+
+        let next = Arc::new(next);
+        *guard = next.clone();
+        Ok(next)
+    }
+
+    /// 修改已有分组的说明（空串 = 清除）。
+    pub fn update_group_description(
+        &self,
+        name: &str,
+        description: &str,
+    ) -> Result<Arc<Config>, SourceAddError> {
+        let name = name.trim();
+        validate_group_name(name)?;
+        let mut guard = self.current.write().expect("config store poisoned");
+        let config = (**guard).clone();
+        if !config.groups.iter().any(|group| group.name == name) {
+            return Err(SourceAddError::NotFound(format!(
+                "group {name} does not exist"
+            )));
+        }
+        let next = config
+            .with_updated_group_description(name, description)
+            .map_err(|err| SourceAddError::Invalid(err.to_string()))?;
+
+        if let Some(path) = &self.path {
+            persist_groups(path, &next.groups)
+                .map_err(|err| SourceAddError::Persist(format!("write overlay: {err}")))?;
+        }
+
+        let next = Arc::new(next);
+        *guard = next.clone();
+        Ok(next)
+    }
+
     /// 删除已有源：校验 → 写 tombstone（`removed_sources`）→ 替换内存快照。
     pub fn remove_source(&self, component: &str) -> Result<Arc<Config>, SourceAddError> {
         validate_component_name(component)?;
@@ -176,11 +230,48 @@ fn validate_component_name(name: &str) -> Result<(), SourceAddError> {
             "component may only contain ASCII letters, digits, '-', '_' and '.'".to_string(),
         ));
     }
-    if matches!(name.to_ascii_lowercase().as_str(), "sources" | "targets") {
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sources" | "targets" | "groups"
+    ) {
         return Err(SourceAddError::Invalid(format!(
             "component {name} is reserved for overlay data files"
         )));
     }
+    Ok(())
+}
+
+fn validate_group_name(name: &str) -> Result<(), SourceAddError> {
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(SourceAddError::Invalid(
+            "group name must be 1..=64 characters".to_string(),
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(SourceAddError::Invalid(
+            "group name cannot contain control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn persist_groups(config_path: &Path, groups: &[SourceGroup]) -> std::io::Result<()> {
+    let dir = overlay_dir(config_path);
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("groups.toml");
+    let tmp = dir.join(".groups.toml.tmp");
+    let fragment = GroupsFragment {
+        groups: groups
+            .iter()
+            .map(|group| GroupRecord {
+                name: &group.name,
+                description: group.description.as_deref().unwrap_or(""),
+            })
+            .collect(),
+    };
+    let text = toml::to_string(&fragment).map_err(std::io::Error::other)?;
+    write_secure(&tmp, text.as_bytes())?;
+    std::fs::rename(&tmp, &file)?;
     Ok(())
 }
 
@@ -205,6 +296,7 @@ fn persist_source(config_path: &Path, source: &Source) -> std::io::Result<()> {
     let fragment = SourceFragment {
         sources: vec![SourceRecord {
             component: &source.component,
+            group: source.group.as_deref(),
             registry: &source.registry,
             repository: &source.repository,
             username: source.username.as_deref(),
@@ -258,6 +350,17 @@ struct SourceFragment<'a> {
 }
 
 #[derive(serde::Serialize)]
+struct GroupsFragment<'a> {
+    groups: Vec<GroupRecord<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct GroupRecord<'a> {
+    name: &'a str,
+    description: &'a str,
+}
+
+#[derive(serde::Serialize)]
 struct RemovedSourcesFragment<'a> {
     removed_sources: Vec<&'a str>,
 }
@@ -265,6 +368,8 @@ struct RemovedSourcesFragment<'a> {
 #[derive(serde::Serialize)]
 struct SourceRecord<'a> {
     component: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<&'a str>,
     registry: &'a str,
     repository: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -312,6 +417,7 @@ namespace = "cloud"
     fn source(component: &str) -> Source {
         Source {
             component: component.to_string(),
+            group: None,
             registry: "ghcr.io".to_string(),
             repository: format!("dayu-sec/{component}"),
             username: None,
@@ -375,6 +481,179 @@ namespace = "cloud"
     }
 
     #[test]
+    fn groups_overlay_merges_descriptions_and_legacy_files_keep_main_description() {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-hub-store-groups-merge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let config_path = dir.join("wist-hub-ctrl.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[server]
+token = "test-token"
+
+[[groups]]
+name = "declared"
+description = "main description"
+"#,
+        )
+        .expect("write config");
+        let overlay = overlay_dir(&config_path);
+        std::fs::create_dir_all(&overlay).expect("overlay dir");
+
+        // 旧版 groups.toml（没有 description 字段）不应清掉主配置里的说明。
+        std::fs::write(
+            overlay.join("groups.toml"),
+            r#"
+[[groups]]
+name = "declared"
+
+[[groups]]
+name = "team-b"
+"#,
+        )
+        .expect("write legacy overlay");
+        let loaded = Config::load(&config_path).expect("load legacy overlay");
+        let declared = loaded
+            .groups
+            .iter()
+            .find(|group| group.name == "declared")
+            .expect("declared");
+        assert_eq!(declared.description.as_deref(), Some("main description"));
+        let team_b = loaded
+            .groups
+            .iter()
+            .find(|group| group.name == "team-b")
+            .expect("team-b");
+        assert_eq!(team_b.description, None);
+
+        // 显式写空说明可以清掉主配置说明。
+        std::fs::write(
+            overlay.join("groups.toml"),
+            r#"
+[[groups]]
+name = "declared"
+description = ""
+"#,
+        )
+        .expect("write cleared overlay");
+        let loaded = Config::load(&config_path).expect("load cleared overlay");
+        let declared = loaded
+            .groups
+            .iter()
+            .find(|group| group.name == "declared")
+            .expect("declared");
+        assert_eq!(declared.description, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn adding_a_group_persists_an_empty_group_and_rejects_duplicates() {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-hub-store-groups-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let config_path = dir.join("wist-hub-ctrl.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[server]
+token = "test-token"
+
+[[sources]]
+component = "existing"
+registry = "ghcr.io"
+repository = "dayu-sec/existing"
+
+[[groups]]
+name = "declared"
+"#,
+        )
+        .expect("write config");
+
+        let loaded = Config::load(&config_path).expect("config with groups");
+        let store = ConfigStore::new(config_path.clone(), loaded);
+        let config = store
+            .add_group(" team-a ", " dayu-sec 的源 ")
+            .expect("add group");
+        let team_a = config
+            .groups
+            .iter()
+            .find(|group| group.name == "team-a")
+            .expect("team-a");
+        assert_eq!(team_a.description.as_deref(), Some("dayu-sec 的源"));
+
+        let overlay = overlay_dir(&config_path).join("groups.toml");
+        let text = std::fs::read_to_string(&overlay).expect("read groups overlay");
+        assert!(text.contains("name = \"team-a\""), "{text}");
+        assert!(text.contains("description = \"dayu-sec 的源\""), "{text}");
+
+        let reloaded = Config::load(&config_path).expect("reload config");
+        let team_a = reloaded
+            .groups
+            .iter()
+            .find(|group| group.name == "team-a")
+            .expect("empty group should survive reload");
+        assert_eq!(team_a.description.as_deref(), Some("dayu-sec 的源"));
+        // 主配置已声明的分组与 groups.toml 重复时不应当成重复分组报错。
+        assert!(reloaded.groups.iter().any(|group| group.name == "declared"));
+
+        let updated = store
+            .update_group_description("team-a", "更新后的说明")
+            .expect("update description");
+        let team_a = updated
+            .groups
+            .iter()
+            .find(|group| group.name == "team-a")
+            .expect("team-a");
+        assert_eq!(team_a.description.as_deref(), Some("更新后的说明"));
+
+        let cleared = store
+            .update_group_description("team-a", "   ")
+            .expect("clear description");
+        let team_a = cleared
+            .groups
+            .iter()
+            .find(|group| group.name == "team-a")
+            .expect("team-a");
+        assert_eq!(team_a.description, None);
+        let reloaded = Config::load(&config_path).expect("reload cleared");
+        assert_eq!(
+            reloaded
+                .groups
+                .iter()
+                .find(|group| group.name == "team-a")
+                .and_then(|group| group.description.clone()),
+            None
+        );
+
+        let err = store.add_group("team-a", "").expect_err("duplicate group");
+        assert!(matches!(err, SourceAddError::Conflict(_)), "{err:?}");
+        let err = store.add_group("   ", "").expect_err("blank group");
+        assert!(matches!(err, SourceAddError::Invalid(_)), "{err:?}");
+        assert!(matches!(
+            store
+                .update_group_description("missing", "x")
+                .expect_err("missing group"),
+            SourceAddError::NotFound(_)
+        ));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn updating_a_source_is_visible_and_reloaded_from_the_overlay() {
         let dir = std::env::temp_dir().join(format!(
             "wist-hub-store-update-{}-{}",
@@ -401,8 +680,10 @@ repository = "dayu-sec/existing"
         .expect("write config");
 
         let store = ConfigStore::new(config_path.clone(), base_config());
+        store.add_group("team-a", "").expect("add group");
         let mut updated = source("existing");
         updated.images = false;
+        updated.group = Some("team-a".to_string());
         store
             .update_source("existing", updated)
             .expect("update source");
@@ -412,6 +693,10 @@ repository = "dayu-sec/existing"
         let reloaded = Config::load(&config_path).expect("reload config");
         let source = reloaded.source("existing").expect("source");
         assert!(!source.images);
+        assert_eq!(source.group.as_deref(), Some("team-a"));
+        let overlay = std::fs::read_to_string(overlay_dir(&config_path).join("existing.toml"))
+            .expect("read overlay");
+        assert!(overlay.contains("group = \"team-a\""), "{overlay}");
 
         std::fs::remove_dir_all(&dir).ok();
     }

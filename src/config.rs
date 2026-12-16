@@ -58,6 +58,9 @@ pub struct Config {
     pub open: Option<OpenConfig>,
     #[serde(default)]
     pub sources: Vec<Source>,
+    /// 显式声明的源分组（`[[groups]]`）；allow 空组，source.group 引用这里的名字。
+    #[serde(default)]
+    pub groups: Vec<SourceGroup>,
     /// 覆盖层里标记删除的源（重命名旧名字时落 tombstone，加载时过滤掉）。
     #[serde(default)]
     pub removed_sources: Vec<String>,
@@ -514,11 +517,23 @@ pub struct LedgerConfig {
     pub database_url: Option<String>,
 }
 
+/// 源分组（在源之上的一层管理维度，可以有 0 个源）。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SourceGroup {
+    pub name: String,
+    /// 分组说明（可选，用于展示 / 提示）。
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
 /// 一个可被分发的组件（= 源镜像仓库）。
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Source {
     /// 组件名 = 目标仓库最后一段的来源，也 CLI 里 `--component` 的取值。
     pub component: String,
+    /// 所属分组（可选，用于 Web 按组查看 / 筛选）。
+    #[serde(default)]
+    pub group: Option<String>,
     /// `ghcr.io`；`images = false` 时可省略。
     #[serde(default)]
     pub registry: String,
@@ -690,6 +705,22 @@ impl Config {
                         .sources
                         .retain(|item| !fragment.removed_sources.contains(&item.component));
                 }
+                // `groups.toml` 会重复写出主配置里已声明的分组；同名时以覆盖层为准（含说明）。
+                // 旧版 overlay 没有 description 字段时保留主配置里的说明。
+                for group in fragment.groups {
+                    let name = group.name.trim();
+                    if let Some(existing) = config
+                        .groups
+                        .iter_mut()
+                        .find(|existing| existing.name.trim() == name)
+                    {
+                        if group.description.is_some() {
+                            existing.description = group.description;
+                        }
+                    } else {
+                        config.groups.push(group);
+                    }
+                }
                 config.targets.extend(fragment.targets);
                 config.storage.extend(fragment.storage);
             }
@@ -750,6 +781,37 @@ impl Config {
     }
 
     /// 运行期删除源（调用方负责写 tombstone 与落盘）。
+    /// 新增一个显式分组（可空组；同名冲突由调用方或验证报错）。
+    pub fn with_added_group(&self, name: &str, description: &str) -> anyhow::Result<Self> {
+        let mut next = self.clone();
+        if next.groups.iter().any(|group| group.name == name) {
+            anyhow::bail!("group {name} already exists");
+        }
+        let description = description.trim();
+        next.groups.push(SourceGroup {
+            name: name.to_string(),
+            description: (!description.is_empty()).then(|| description.to_string()),
+        });
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// 修改已有分组的说明（空串 = 清除说明）。
+    pub fn with_updated_group_description(
+        &self,
+        name: &str,
+        description: &str,
+    ) -> anyhow::Result<Self> {
+        let mut next = self.clone();
+        let Some(group) = next.groups.iter_mut().find(|group| group.name == name) else {
+            anyhow::bail!("group {name} does not exist");
+        };
+        let description = description.trim();
+        group.description = (!description.is_empty()).then(|| description.to_string());
+        next.validate()?;
+        Ok(next)
+    }
+
     pub fn with_removed_source(&self, component: &str) -> anyhow::Result<Self> {
         let mut next = self.clone();
         let before = next.sources.len();
@@ -763,6 +825,36 @@ impl Config {
 
     /// 归一化：把新旧两种 target 写法收口成统一字段，并固定子存储名。
     fn normalize(&mut self) -> anyhow::Result<()> {
+        for group in &mut self.groups {
+            group.name = group.name.trim().to_string();
+            group.description = group
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+        }
+        for source in &mut self.sources {
+            source.group = source
+                .group
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+        }
+        // 手写配置里直接给了 source.group 时，自动补进分组列表（已声明的同名分组不重复加）。
+        let mut known: BTreeSet<String> =
+            self.groups.iter().map(|group| group.name.clone()).collect();
+        for source in &self.sources {
+            if let Some(group) = &source.group
+                && known.insert(group.clone())
+            {
+                self.groups.push(SourceGroup {
+                    name: group.clone(),
+                    description: None,
+                });
+            }
+        }
         for storage in &mut self.storage {
             storage.normalize()?;
         }
@@ -797,6 +889,15 @@ impl Config {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        let mut group_names = BTreeSet::new();
+        for group in &self.groups {
+            if group.name.is_empty() {
+                anyhow::bail!("[[groups]] needs name");
+            }
+            if !group_names.insert(group.name.clone()) {
+                anyhow::bail!("duplicate group {}", group.name);
+            }
+        }
         let mut storage_names = BTreeSet::new();
         for storage in &self.storage {
             if storage.name.trim().is_empty() {
@@ -831,6 +932,11 @@ impl Config {
             }
             if !components.insert(source.component.clone()) {
                 anyhow::bail!("duplicate component {}", source.component);
+            }
+            if let Some(group) = source.group.as_deref()
+                && !group_names.contains(group)
+            {
+                anyhow::bail!("source {}: unknown group {group}", source.component);
             }
             if let Some(names) = source.storage.as_deref() {
                 if names.is_empty() {
@@ -1275,6 +1381,61 @@ file = "cred.toml"
         let target = config.target("tcr").expect("target");
         assert_eq!(target.repository_for(source), "cloud/wist-field-api");
         assert_eq!(source.image(), "ghcr.io/dayu-sec/wist-field-api");
+    }
+
+    #[test]
+    fn groups_parse_descriptions_and_backfill_source_groups() {
+        let config = Config::parse_with(
+            r#"
+[[groups]]
+name = " team-a "
+description = " dayu-sec 的源 "
+
+[[sources]]
+component = "demo"
+registry = "ghcr.io"
+repository = "dayu-sec/demo"
+group = "team-b"
+"#,
+            &EnvDict::new(),
+        )
+        .expect("config");
+        let team_a = config
+            .groups
+            .iter()
+            .find(|group| group.name == "team-a")
+            .expect("team-a");
+        assert_eq!(team_a.description.as_deref(), Some("dayu-sec 的源"));
+        let team_b = config
+            .groups
+            .iter()
+            .find(|group| group.name == "team-b")
+            .expect("team-b backfilled from source.group");
+        assert_eq!(team_b.description, None);
+
+        let err = Config::parse_with(
+            r#"
+[[groups]]
+name = "team-a"
+
+[[groups]]
+name = "team-a"
+description = "dup"
+"#,
+            &EnvDict::new(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("duplicate group"), "{err}");
+
+        let err = Config::parse_with(
+            r#"
+[[groups]]
+name = "   "
+"#,
+            &EnvDict::new(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("needs name"), "{err}");
     }
 
     fn with_storage(raw: &str) -> String {

@@ -63,6 +63,8 @@ pub fn admin_router(state: AppState) -> axum::Router {
             post(manual_package_sync),
         )
         .route("/api/targets", get(list_targets))
+        .route("/api/groups", post(create_group))
+        .route("/api/groups/{name}", put(update_group_description))
         .route("/api/sources", post(add_source))
         .route(
             "/api/sources/{component}",
@@ -481,9 +483,126 @@ async fn list_targets(State(state): State<AppState>) -> Response {
         .collect();
     Json(json!({
         "targets": targets,
+        "groups": groups_json(&config),
         "sources": config.sources.iter().map(source_json).collect::<Vec<_>>(),
     }))
     .into_response()
+}
+
+fn groups_json(config: &Config) -> Vec<serde_json::Value> {
+    config
+        .groups
+        .iter()
+        .map(|group| {
+            json!({
+                "name": group.name,
+                "description": group.description,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Deserialize)]
+struct NewGroupRequest {
+    name: String,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateGroupRequest {
+    #[serde(default)]
+    description: String,
+}
+
+/// 新建一个源分组（可空组；可选说明）。
+async fn create_group(
+    State(state): State<AppState>,
+    Json(body): Json<NewGroupRequest>,
+) -> Response {
+    let name = body.name.trim();
+    match state.config.add_group(name, &body.description) {
+        Ok(config) => {
+            log::info!(
+                "config: added group {name}, now {} group(s)",
+                config.groups.len()
+            );
+            let description = config
+                .groups
+                .iter()
+                .find(|group| group.name == name)
+                .and_then(|group| group.description.clone());
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "group": name,
+                    "description": description,
+                    "groups": groups_json(&config),
+                    "sources": config.sources.iter().map(source_json).collect::<Vec<_>>(),
+                })),
+            )
+                .into_response()
+        }
+        Err(SourceAddError::Conflict(message)) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": {"code": "group_exists", "message": message}})),
+        )
+            .into_response(),
+        Err(SourceAddError::Invalid(message)) => bad_request("invalid_group", &message),
+        Err(SourceAddError::Persist(message)) => {
+            log::error!("config: persist group {name} failed: {message}");
+            server_error("config_write_failed", &message)
+        }
+        Err(SourceAddError::NotFound(message)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"code": "group_not_found", "message": message}})),
+        )
+            .into_response(),
+    }
+}
+
+/// 修改已有分组的说明（空串 = 清除）。
+async fn update_group_description(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<UpdateGroupRequest>,
+) -> Response {
+    let name = name.trim();
+    match state
+        .config
+        .update_group_description(name, &body.description)
+    {
+        Ok(config) => {
+            log::info!("config: updated group {name} description");
+            let description = config
+                .groups
+                .iter()
+                .find(|group| group.name == name)
+                .and_then(|group| group.description.clone());
+            Json(json!({
+                "group": name,
+                "description": description,
+                "groups": groups_json(&config),
+                "sources": config.sources.iter().map(source_json).collect::<Vec<_>>(),
+            }))
+            .into_response()
+        }
+        Err(SourceAddError::NotFound(message)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"code": "group_not_found", "message": message}})),
+        )
+            .into_response(),
+        Err(SourceAddError::Invalid(message)) => bad_request("invalid_group", &message),
+        Err(SourceAddError::Persist(message)) => {
+            log::error!("config: persist group {name} failed: {message}");
+            server_error("config_write_failed", &message)
+        }
+        Err(SourceAddError::Conflict(message)) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": {"code": "group_exists", "message": message}})),
+        )
+            .into_response(),
+    }
 }
 
 /// 新增一个订阅源。
@@ -518,6 +637,8 @@ struct NewSourceRequest {
     releases: Option<bool>,
     #[serde(default)]
     storage: Option<Vec<String>>,
+    #[serde(default)]
+    group: Option<String>,
 }
 
 async fn add_source(State(state): State<AppState>, Json(body): Json<NewSourceRequest>) -> Response {
@@ -583,8 +704,23 @@ async fn add_source(State(state): State<AppState>, Json(body): Json<NewSourceReq
         )
     };
 
+    let group = body
+        .group
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(group) = group.as_deref()
+        && !current.groups.iter().any(|item| item.name == group)
+    {
+        return bad_request(
+            "unknown_group",
+            &format!("group {group} does not exist; create it first"),
+        );
+    }
     let source = Source {
         component,
+        group,
         registry,
         repository,
         username: body
@@ -659,6 +795,8 @@ struct UpdateSourceRequest {
     releases: Option<bool>,
     #[serde(default)]
     storage: Option<Vec<String>>,
+    #[serde(default)]
+    group: Option<String>,
 }
 
 /// 修改已有源：其余字段按请求体覆盖（凭据留空 = 保持原值）；支持改名。
@@ -724,6 +862,16 @@ async fn update_source(
             .filter(|name| !name.is_empty())
             .collect();
         next.storage = (!names.is_empty()).then_some(names);
+    }
+    if let Some(group) = body.group {
+        let value = group.trim();
+        if !value.is_empty() && !current.groups.iter().any(|item| item.name == value) {
+            return bad_request(
+                "unknown_group",
+                &format!("group {value} does not exist; create it first"),
+            );
+        }
+        next.group = (!value.is_empty()).then(|| value.to_string());
     }
 
     match state.config.update_source(&component, next.clone()) {
@@ -1063,6 +1211,22 @@ async fn api_meta(State(state): State<AppState>) -> Response {
                 "summary": "本接口清单",
                 "auth": true,
                 "probe": "meta",
+            },
+            {
+                "method": "POST",
+                "path": "/api/groups",
+                "summary": "新建源分组（写接口，不自动探测）",
+                "auth": true,
+                "probe": "none",
+                "write": true,
+            },
+            {
+                "method": "PUT",
+                "path": "/api/groups/{name}",
+                "summary": "修改分组说明（写接口，不自动探测）",
+                "auth": true,
+                "probe": "none",
+                "write": true,
             },
             {
                 "method": "GET",
@@ -1604,6 +1768,7 @@ fn encode_segment(value: &str) -> String {
 fn source_json(source: &Source) -> serde_json::Value {
     json!({
         "component": source.component,
+        "group": source.group,
         "image": source.image(),
         "registry": source.registry,
         "repository": source.repository,
@@ -2626,6 +2791,167 @@ namespace = "cloud"
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["source"]["component"], "custom");
+    }
+
+    #[tokio::test]
+    async fn source_groups_can_be_created_and_assigned() {
+        let app = app_with(update_source_config(), None);
+
+        // 分组必须先显式创建，给源传未建过的组要拒绝。
+        let (status, body) = post_json(
+            &app,
+            "/api/sources",
+            Some("test-token"),
+            json!({"repo": "dayu-sec/new-src", "group": "team-b"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "unknown_group");
+        let (status, body) = put_json(
+            &app,
+            "/api/sources/custom",
+            Some("test-token"),
+            json!({"group": "team-a"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "unknown_group");
+
+        // 新建空分组（trim 后落库，带说明）。
+        let (status, body) = post_json(
+            &app,
+            "/api/groups",
+            Some("test-token"),
+            json!({"name": " team-a ", "description": " dayu-sec 的源 "}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["group"], "team-a");
+        assert_eq!(body["description"], "dayu-sec 的源");
+        assert_eq!(
+            body["groups"],
+            json!([{"name": "team-a", "description": "dayu-sec 的源"}])
+        );
+        assert_eq!(body["sources"].as_array().expect("sources").len(), 3);
+
+        // 分组说明可更新、可清空；空名/不存在分组有对应错误。
+        let (status, body) = put_json(
+            &app,
+            "/api/groups/team-a",
+            Some("test-token"),
+            json!({"description": " 更新后的说明 "}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["description"], "更新后的说明");
+        let (status, body) = put_json(
+            &app,
+            "/api/groups/missing",
+            Some("test-token"),
+            json!({"description": "x"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "group_not_found");
+
+        // 重复建组冲突；空名非法。
+        let (status, body) = post_json(
+            &app,
+            "/api/groups",
+            Some("test-token"),
+            json!({"name": "team-a"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "group_exists");
+        let (status, body) = post_json(
+            &app,
+            "/api/groups",
+            Some("test-token"),
+            json!({"name": "   "}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_group");
+
+        let (status, body) = post_json(
+            &app,
+            "/api/groups",
+            Some("test-token"),
+            json!({"name": "team-b"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+
+        // 在组内添加源（组名 trim 后落库）。
+        let (status, body) = post_json(
+            &app,
+            "/api/sources",
+            Some("test-token"),
+            json!({"repo": "dayu-sec/new-src", "group": " team-b "}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["source"]["group"], "team-b");
+
+        // 把已有源移入组。
+        let (status, body) = put_json(
+            &app,
+            "/api/sources/custom",
+            Some("test-token"),
+            json!({"group": " team-a "}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["source"]["group"], "team-a");
+
+        let (status, body) = get(&app, "/api/targets", Some("test-token")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["groups"],
+            json!([
+                {"name": "team-a", "description": "更新后的说明"},
+                {"name": "team-b", "description": null}
+            ])
+        );
+        let custom = body["sources"]
+            .as_array()
+            .expect("sources")
+            .iter()
+            .find(|source| source["component"] == "custom")
+            .expect("custom source");
+        assert_eq!(custom["group"], "team-a");
+
+        // 清空分组。
+        let (status, body) = put_json(
+            &app,
+            "/api/sources/custom",
+            Some("test-token"),
+            json!({"group": "  "}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["source"]["group"].is_null(), "{body}");
+
+        // 分组说明可以清空；超长分组名拒绝。
+        let (status, body) = put_json(
+            &app,
+            "/api/groups/team-a",
+            Some("test-token"),
+            json!({"description": "   "}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["description"].is_null(), "{body}");
+        let (status, body) = post_json(
+            &app,
+            "/api/groups",
+            Some("test-token"),
+            json!({"name": "x".repeat(65), "description": "too long"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_group");
     }
 
     #[tokio::test]

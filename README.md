@@ -64,6 +64,7 @@ ctrl 自动推导：
 | 字段 | 规则 |
 |---|---|
 | `component` | 仓库名（`wist-field-api`） |
+| `group` | 可选分组名（Web 按组展示 / 筛选，留空 = 未分组） |
 | `registry` / `repository` | `ghcr.io` / `owner/repo` |
 | `images` | 是否有容器镜像（默认 `true`）；纯二进制项目设 `images = false`，只同步 Release 包 |
 | `releases` | 配了 `[github] token` + 至少一个 target storage 时自动开；否则只同步镜像并在 `notes` 里说明 |
