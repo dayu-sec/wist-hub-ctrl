@@ -35,8 +35,9 @@ orion-sec = "0.7"
 orion-variate = "0.14"
 # 管理面访问凭据（wist-cred 的验证方 X）：mTLS 收摘要 + 本地 Bearer 校验。
 # 与 wist-center / wist-field-api 同一套运行时（摘要只存 sha256）。
-wist-cred-peer = "0.5"
-wist-auth = { version = "0.3", features = ["credential"] }
+# 0.4：签发方公钥双格式（Ed25519 / P-384）；0.6：trust bundle / issuer keyset 接收。
+wist-cred-peer = "0.6"
+wist-auth = { version = "0.4", features = ["credential"] }
 wist-pki = "0.1.2"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 # OCI Distribution API 全走运行时 HTTP；rustls 后端（不依赖系统 OpenSSL）。

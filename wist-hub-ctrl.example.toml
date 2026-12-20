@@ -20,7 +20,7 @@ token = "${SEC_WIST_HUB_ADMIN_TOKEN}"
 # 材料全部来自接入命令落的 `cred.toml`（`[identity]` + `[verify]`）；这里只写一句 `file`。
 # 接入命令（在 wist-hub 主机、栈根目录跑）：
 #   curl -fsSLk 'https://cred.example.com:4444/enroll/wot_…/join.sh' \
-#     | bash -s -- --dir './identity/hub/cred' --roles admin,read,download
+#     | bash -s -- --insecure --dir './identity/hub/cred' --roles admin,read,download
 # 部署时记得在 wist-cred 侧把本服务的收数地址登记成
 #   https://<wist-hub 主机>:3103/api/v1/internal/credentials
 # 配了这一段之后：管理面先认 `wcr_…` 凭据 token，`[server] token` 仅作 break-glass。
@@ -28,7 +28,8 @@ token = "${SEC_WIST_HUB_ADMIN_TOKEN}"
 # file = "./identity/hub/cred/cred.toml"
 # cred 推送摘要的 mTLS 监听（cred 要能连到这里）。
 # listen_addr = "0.0.0.0:3103"
-# 摘要表落盘（只存 sha256）；省略 = `cred.toml` 同目录的 `credentials.json`。
+# 摘要表落盘（只存 sha256）；trust-bundle.json 落在同目录。
+# 省略 = `cred.toml` 同目录的 `credentials.json`。
 # 相对路径按 `cred.toml` 所在目录解。
 # store_path = "credentials.json"
 # 进管理面需要的角色（命中一个即可）。

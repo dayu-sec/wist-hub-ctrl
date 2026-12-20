@@ -211,6 +211,12 @@ async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
             "audience": runtime.audience(),
             // 能通过认证的 token 条数；0 = cred 还没推过，先查对端登记与地址。
             "registered": runtime.registered(),
+            // trust bundle / keyset 接收状态：未收到过时 revision = 0。
+            "trust_bundle_supported": runtime.trust_bundle_supported(),
+            "root_rotation_supported": runtime.root_rotation_supported(),
+            "trust_bundle_revision": runtime.trust_bundle_revision(),
+            "issuer_keys_generation": runtime.issuer_keys_generation(),
+            "supported_signature_algorithms": runtime.supported_signature_algorithms(),
         })
     });
     Json(json!({
@@ -3084,6 +3090,14 @@ namespace = "cloud"
         assert_eq!(body["credentials"]["enabled"], true);
         assert_eq!(body["credentials"]["audience"], "wist-hub");
         assert_eq!(body["credentials"]["registered"], 1);
+        assert_eq!(body["credentials"]["trust_bundle_supported"], false);
+        assert_eq!(body["credentials"]["root_rotation_supported"], false);
+        assert_eq!(body["credentials"]["trust_bundle_revision"], 0);
+        assert_eq!(body["credentials"]["issuer_keys_generation"], 0);
+        assert_eq!(
+            body["credentials"]["supported_signature_algorithms"],
+            json!(["ed25519", "ecdsa-p384-sha384"])
+        );
 
         // 存活探针：匿名可访问，且不泄露任何计数。
         let (status, body) = get(&app, "/livez", None).await;

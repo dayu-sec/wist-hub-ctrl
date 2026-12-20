@@ -54,7 +54,7 @@ struct VerifySection {
     /// 签发方身份白名单（客户端证书的 `id`），通常就是 `wist-cred`。
     #[serde(default)]
     allowed_issuers: Vec<String>,
-    /// 记录必须带签发方 Ed25519 签名。
+    /// 记录必须带签发方签名（Ed25519 / ECDSA P-384）。
     #[serde(default)]
     require_signature: bool,
     /// 签发方公钥（一行一把，轮换期可两把）。
@@ -150,6 +150,31 @@ impl CredentialRuntime {
     /// 当前能通过认证的 token 条数。
     pub fn registered(&self) -> usize {
         self.peer.registered()
+    }
+
+    /// 是否已开启 trust bundle / keyset 接收路由。
+    pub fn trust_bundle_supported(&self) -> bool {
+        self.peer.trust_bundle_supported()
+    }
+
+    /// 最近一次收到的 trust bundle 版本号（没收到过 = 0）。
+    pub fn trust_bundle_revision(&self) -> u64 {
+        self.peer.trust_bundle_revision()
+    }
+
+    /// 签发方密钥集代数（root-signed keyset 自动采纳后递增）。
+    pub fn issuer_keys_generation(&self) -> u64 {
+        self.peer.issuer_keys_generation()
+    }
+
+    /// 是否已 pin issuer root（root-signed keyset 自动轮换的前提）。
+    pub fn root_rotation_supported(&self) -> bool {
+        self.peer.root_rotation_supported()
+    }
+
+    /// 支持的授权记录签名算法。
+    pub fn supported_signature_algorithms(&self) -> Vec<&'static str> {
+        self.peer.supported_signature_algorithms()
     }
 
     /// 测试用：只验 token，不起收数口（没有证书材料）。
@@ -262,7 +287,8 @@ pub fn build(config: &CredentialsConfig) -> anyhow::Result<CredentialRuntime> {
         }
     }
 
-    let mut peer_config = PeerConfig::new(cred.verify.audience.clone(), store_path(config, base))
+    let store = store_path(config, base);
+    let mut peer_config = PeerConfig::new(cred.verify.audience.clone(), store.clone())
         .known_roles(cred.verify.roles.clone())
         .require_signature(cred.verify.require_signature);
     for (role, seconds) in &config.max_ttl_by_role {
@@ -273,9 +299,8 @@ pub fn build(config: &CredentialsConfig) -> anyhow::Result<CredentialRuntime> {
     }
     if let Some(path) = &cred.verify.issuer_public_key_file {
         let path = resolve(base, path);
-        for key in load_issuer_keys(&path, cred.verify.require_signature)? {
-            peer_config = peer_config.issuer_public_key(key);
-        }
+        peer_config =
+            configure_verifier_keys(peer_config, &path, cred.verify.require_signature, &store)?;
     } else if cred.verify.require_signature {
         bail!(
             "{}: [verify].require_signature = true but issuer_public_key_file is missing",
@@ -357,8 +382,40 @@ fn resolve(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// 注册验签公钥并开启 trust bundle / keyset 接收。
+///
+/// `issuer_key_file` 指向接入命令落的 `issuer-signing.pub`（一行一把，轮换期可多把；
+/// 支持旧裸 64-hex Ed25519 与 `ecdsa-p384-sha384:<194-hex>`）。同目录可选的
+/// `trust-bundle-signing.pub` / `issuer-root.pub` 由接入命令在注册时下发：
+/// 前者验 trust bundle 签名，后者 pin issuer root（root-signed keyset 自动轮换用）。
+/// trust bundle 落盘位置与摘要表同目录（`trust-bundle.json`）。
+fn configure_verifier_keys(
+    mut peer_config: PeerConfig,
+    issuer_key_file: &Path,
+    require_signature: bool,
+    store: &Path,
+) -> anyhow::Result<PeerConfig> {
+    for key in load_issuer_keys(issuer_key_file, require_signature)? {
+        peer_config = peer_config.issuer_verifier_key(key);
+    }
+    let dir = issuer_key_file.parent().unwrap_or_else(|| Path::new("."));
+    for key in load_optional_verifier_keys(&dir.join("trust-bundle-signing.pub"))? {
+        peer_config = peer_config.trust_bundle_verifier_key(key);
+    }
+    for key in load_optional_verifier_keys(&dir.join("issuer-root.pub"))? {
+        peer_config = peer_config.issuer_root_key(key);
+    }
+    Ok(peer_config.trust_bundle_store(store.with_file_name("trust-bundle.json")))
+}
+
 /// 读签发方公钥：一行一把（轮换期可同时信任新旧两把）。
-fn load_issuer_keys(path: &Path, required: bool) -> anyhow::Result<Vec<Vec<u8>>> {
+/// 支持旧裸 64-hex（Ed25519）与 `ecdsa-p384-sha384:<194-hex>` 双格式行。
+///
+/// `required = false`（灰度窗口，验签关着）时文件缺失不致命：现场可能还没重新接入。
+fn load_issuer_keys(
+    path: &Path,
+    required: bool,
+) -> anyhow::Result<Vec<wist_auth::signing::VerifierKey>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if !required => {
@@ -371,19 +428,31 @@ fn load_issuer_keys(path: &Path, required: bool) -> anyhow::Result<Vec<Vec<u8>>>
         }
         Err(err) => return Err(anyhow::anyhow!("read {}: {err}", path.display())),
     };
-    let keys = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            wist_auth::signing::parse_public_key_hex(line)
-                .map_err(|err| anyhow::anyhow!("{}: {err}", path.display()))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    if keys.is_empty() && required {
-        bail!("{} contains no public key", path.display());
+    let keys = wist_auth::signing::parse_verifier_keys(&text)
+        .map_err(|err| anyhow::anyhow!("{}: {err}", path.display()))?;
+    if keys.is_empty() {
+        if required {
+            bail!("{} contains no public key", path.display());
+        }
+        log::warn!(
+            "credentials: issuer public key {} is empty; \
+             signature verification is disabled, so this is not fatal",
+            path.display()
+        );
     }
     Ok(keys)
+}
+
+/// 读同目录可选的 trust bundle / root 公钥文件；不存在时返回空（保持旧现场可启动）。
+fn load_optional_verifier_keys(
+    path: &Path,
+) -> anyhow::Result<Vec<wist_auth::signing::VerifierKey>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => wist_auth::signing::parse_verifier_keys(&text)
+            .map_err(|err| anyhow::anyhow!("{}: {err}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(anyhow::anyhow!("read {}: {err}", path.display())),
+    }
 }
 
 #[cfg(test)]
@@ -442,6 +511,7 @@ pub(crate) mod tests {
             expires_at: now + 3600,
             revision: 1,
             revoked_at: None,
+            signature_algorithm: None,
             signature: None,
         }
     }
@@ -544,6 +614,141 @@ pub(crate) mod tests {
         assert_eq!(
             runtime(revoked_peer).verify("wcr-revoked"),
             Err(VerifyError::Invalid)
+        );
+    }
+
+    fn p384_line(seed: u8) -> String {
+        format!("ecdsa-p384-sha384:04{}", format!("{seed:02x}").repeat(96))
+    }
+
+    fn write_key(dir: &Path, name: &str, content: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, content).expect("write key file");
+        path
+    }
+
+    #[test]
+    fn issuer_keys_accept_ed25519_and_p384_lines() {
+        let dir = temp_dir("issuer-keys");
+        let path = write_key(
+            &dir,
+            "issuer-signing.pub",
+            &format!("{}\n{}\n", "aa".repeat(32), p384_line(0x04)),
+        );
+        let keys = load_issuer_keys(&path, true).expect("load keys");
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].alg.as_str(), "ed25519");
+        assert_eq!(keys[0].public_key_hex(), "aa".repeat(32));
+        assert_eq!(keys[1].alg.as_str(), "ecdsa-p384-sha384");
+        assert_eq!(keys[1].key.len(), 97);
+    }
+
+    #[test]
+    fn missing_or_empty_issuer_keys_follow_require_signature() {
+        let dir = temp_dir("issuer-missing");
+        let missing = dir.join("issuer-signing.pub");
+        assert!(load_issuer_keys(&missing, true).is_err());
+        assert!(
+            load_issuer_keys(&missing, false)
+                .expect("tolerated")
+                .is_empty()
+        );
+
+        let empty = write_key(&dir, "empty.pub", "\n# only a comment\n");
+        assert!(load_issuer_keys(&empty, true).is_err());
+        assert!(
+            load_issuer_keys(&empty, false)
+                .expect("tolerated")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_invalid_issuer_key_line_is_rejected() {
+        let dir = temp_dir("issuer-invalid");
+        let path = write_key(&dir, "issuer-signing.pub", "not-hex\n");
+        let err = load_issuer_keys(&path, true).expect_err("must reject");
+        assert!(err.to_string().contains("issuer-signing.pub"), "{err}");
+    }
+
+    #[test]
+    fn trust_bundle_and_root_keys_are_registered_with_the_peer() {
+        let dir = temp_dir("trust-keys");
+        let issuer = write_key(
+            &dir,
+            "issuer-signing.pub",
+            &format!("{}\n", p384_line(0x01)),
+        );
+        write_key(
+            &dir,
+            "trust-bundle-signing.pub",
+            &format!("{}\n", p384_line(0x02)),
+        );
+        write_key(&dir, "issuer-root.pub", &format!("{}\n", p384_line(0x03)));
+        let store = dir.join("credentials.json");
+
+        let config = configure_verifier_keys(
+            PeerConfig::new("wist-hub", store.clone()).known_roles(["admin"]),
+            &issuer,
+            true,
+            &store,
+        )
+        .expect("configure");
+        let peer = Peer::open(config).expect("open peer");
+        assert!(peer.trust_bundle_supported());
+        assert!(peer.bundle_issuer_keys_supported());
+        assert!(peer.root_rotation_supported());
+        assert_eq!(peer.trust_bundle_revision(), 0);
+        assert_eq!(peer.issuer_keys_generation(), 0);
+        assert!(
+            peer.supported_signature_algorithms()
+                .contains(&"ecdsa-p384-sha384")
+        );
+        assert!(peer.supported_signature_algorithms().contains(&"ed25519"));
+    }
+
+    #[test]
+    fn trust_bundle_routes_open_without_optional_keys() {
+        let dir = temp_dir("trust-legacy");
+        let issuer = write_key(
+            &dir,
+            "issuer-signing.pub",
+            &format!("{}\n", "bb".repeat(32)),
+        );
+        let store = dir.join("credentials.json");
+        let config = configure_verifier_keys(
+            PeerConfig::new("wist-hub", store.clone()),
+            &issuer,
+            true,
+            &store,
+        )
+        .expect("configure");
+        let peer = Peer::open(config).expect("open peer");
+        assert!(peer.trust_bundle_supported());
+        assert!(!peer.bundle_issuer_keys_supported());
+        assert!(!peer.root_rotation_supported());
+    }
+
+    #[test]
+    fn an_invalid_trust_bundle_or_root_key_is_rejected() {
+        let dir = temp_dir("trust-invalid");
+        let issuer = write_key(
+            &dir,
+            "issuer-signing.pub",
+            &format!("{}\n", p384_line(0x01)),
+        );
+        write_key(&dir, "trust-bundle-signing.pub", "zz\n");
+        let store = dir.join("credentials.json");
+        let err = configure_verifier_keys(
+            PeerConfig::new("wist-hub", store.clone()),
+            &issuer,
+            true,
+            &store,
+        )
+        .expect_err("must reject");
+        assert!(
+            err.to_string().contains("trust-bundle-signing.pub"),
+            "{err}"
         );
     }
 }

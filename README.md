@@ -282,18 +282,23 @@ allow_admin = true
 
 ```bash
 curl -fsSLk 'https://cred.example.com:4444/enroll/wot_…/join.sh' \
-  | bash -s -- --dir './identity/hub/cred' --roles admin,read,download
+  | bash -s -- --insecure --dir './identity/hub/cred' --roles admin,read,download
 ```
 
 - cred 侧登记的本服务名（`audience`）必须与 `cred.toml` 的 `[verify].audience` 一致；
   收数地址是 `https://<wist-hub 主机>:3103/api/v1/internal/credentials`。
+- 接入命令同时下发 `trust-bundle-signing.pub` / `issuer-root.pub`（P-384），这两个公钥在启动期加载；
+  首次接入或重新接入后需重启一次 ctrl。之后 cred 会推送 trust bundle / issuer keyset
+  （落盘在 `store_path` 同目录的 `trust-bundle.json`）；签发方签名支持 Ed25519 与 ECDSA P-384。
 - 启动期就把 TLS 建好：证书缺失 / 链不对**拒绝启动**，不留“只认凭据但 listener 起不来”的半启用状态。
 - 摘要表只落 sha256，不进 PG；撤销后重启不会复活。
 - `[server] token` 降级为 **break-glass**：只在**管理面**可用（命中打 `warn`），开放面不接受。
 - 状态语义：没带 token → 401 `missing_token`；token 不认识 / 过期 / 撤销 → 401 `invalid_token`；
   认证通过但角色不够 → **403**（`admin_role_required` / `open_role_required`）；
   摘要表读不了 → 500。
-- `/healthz` 的 `credentials` 字段（`enabled` / `audience` / `registered`）用来确认推送是否真到了；
+- `/healthz` 的 `credentials` 字段（`enabled` / `audience` / `registered` /
+  `trust_bundle_supported` / `root_rotation_supported` / `trust_bundle_revision` /
+  `issuer_keys_generation` / `supported_signature_algorithms`）用来确认推送与信任锚是否真到了；
   `registered = 0` 先查 cred 侧的对端登记与收数地址。
 
 ## 安全
