@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## [0.10.0-alpha] - 2026-12-21
+
+### 新增（wist-cred trust bundle / P-384）
+
+- 接入 `wist-cred` trust bundle 与 issuer keyset：启动期加载 `trust-bundle-signing.pub` /
+  `issuer-root.pub`，bundle 落盘在 `store_path` 同目录的 `trust-bundle.json`，支持 root-signed keyset 自动轮换。
+- 签发方授权记录签名支持 Ed25519 与 ECDSA P-384 双格式，接入命令下发的 P-384 公钥可直接验签。
+- `/healthz` 的 `credentials` 增加 `trust_bundle_supported` / `root_rotation_supported` /
+  `trust_bundle_revision` / `issuer_keys_generation` / `supported_signature_algorithms`，
+  便于确认信任锚与推送状态。
+- 依赖升级：`wist-cred-peer 0.6`、`wist-auth 0.4`。
+
 ## [0.9.0-alpha] - 2026-12-16
 
 ### 新增（源分组与说明）
