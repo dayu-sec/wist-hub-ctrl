@@ -22,9 +22,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
-use wist_cred_peer::{Config as PeerConfig, Peer};
+use wist_cred_peer::{Config as PeerConfig, Peer, TrustAnchorFile};
 
-use crate::config::CredentialsConfig;
+use crate::config::{CredentialsConfig, TrustAnchorConfig};
 
 /// `cred.toml`（接入命令落的文件，与材料同目录）。
 ///
@@ -291,6 +291,7 @@ pub fn build(config: &CredentialsConfig) -> anyhow::Result<CredentialRuntime> {
     let mut peer_config = PeerConfig::new(cred.verify.audience.clone(), store.clone())
         .known_roles(cred.verify.roles.clone())
         .require_signature(cred.verify.require_signature);
+    peer_config = apply_trust_anchors(peer_config, &config.trust_anchors, base);
     for (role, seconds) in &config.max_ttl_by_role {
         peer_config = peer_config.max_ttl(role.clone(), *seconds);
     }
@@ -365,6 +366,22 @@ pub fn spawn_listener(runtime: Arc<CredentialRuntime>) {
         "credentials listener on {listen} (mTLS, audience {:?})",
         runtime.peer.config().audience
     );
+}
+
+fn apply_trust_anchors(
+    mut peer_config: PeerConfig,
+    anchors: &[TrustAnchorConfig],
+    base: &Path,
+) -> PeerConfig {
+    for anchor in anchors {
+        let mut item =
+            TrustAnchorFile::new(resolve(base, &anchor.file)).hosts(anchor.hosts.iter().cloned());
+        if let Some(id) = &anchor.id {
+            item = item.id(id.clone());
+        }
+        peer_config = peer_config.trust_anchor(item);
+    }
+    peer_config
 }
 
 fn store_path(config: &CredentialsConfig, base: &Path) -> PathBuf {
@@ -669,6 +686,37 @@ pub(crate) mod tests {
         let path = write_key(&dir, "issuer-signing.pub", "not-hex\n");
         let err = load_issuer_keys(&path, true).expect_err("must reject");
         assert!(err.to_string().contains("issuer-signing.pub"), "{err}");
+    }
+
+    #[test]
+    fn trust_anchors_are_wired_to_the_cred_peer() {
+        let dir = temp_dir("anchors");
+        let (_authority, ca_pem, _key_pem) =
+            wist_pki::CertificateAuthority::generate("Wist Hub Web CA").expect("generate CA");
+        let ca_path = dir.join("web-ca.pem");
+        std::fs::write(&ca_path, ca_pem).expect("write CA");
+        let config = crate::config::CredentialsConfig {
+            file: dir.join("cred.toml"),
+            listen_addr: "127.0.0.1:0".to_string(),
+            store_path: None,
+            required_roles: vec!["admin".to_string()],
+            max_ttl_by_role: Default::default(),
+            trust_anchors: vec![crate::config::TrustAnchorConfig {
+                file: PathBuf::from("web-ca.pem"),
+                hosts: vec!["hub.example.com".to_string()],
+                id: Some("hub-web-ca".to_string()),
+            }],
+        };
+        let base = config.file.parent().expect("base").to_path_buf();
+        let peer_config =
+            PeerConfig::new("wist-hub", dir.join("credentials.json")).known_roles(["admin"]);
+        let peer_config = apply_trust_anchors(peer_config, &config.trust_anchors, &base);
+        let peer = Peer::open(peer_config).expect("open peer");
+        let served = peer.served_trust_anchors().expect("served anchors");
+        assert_eq!(served.anchors.len(), 1);
+        assert_eq!(served.anchors[0].id.as_deref(), Some("hub-web-ca"));
+        assert_eq!(served.anchors[0].hosts, vec!["hub.example.com"]);
+        assert_eq!(served.revision.len(), 64);
     }
 
     #[test]

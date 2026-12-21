@@ -116,6 +116,23 @@ pub struct CredentialsConfig {
     /// 这里把「谁能持有多久」收回到部署侧，换个签发时长不需要改 X。
     #[serde(default)]
     pub max_ttl_by_role: std::collections::BTreeMap<String, i64>,
+    /// 向 cred 暴露的信任证书（cred 主动来拉取）：本服务自己的 CA / 证书文件。
+    #[serde(default)]
+    pub trust_anchors: Vec<TrustAnchorConfig>,
+}
+
+/// `[credentials.trust_anchors]`：一个公开给 cred 拉取的证书文件。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustAnchorConfig {
+    /// 证书 PEM 路径；相对路径按 `[credentials] file` 指向的 `cred.toml` 所在目录解。
+    pub file: PathBuf,
+    /// 这个锁定适用的主机名；空 = 由 cred 回落为该认证系统登记的 host。
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// 可选自定义 id；不写时由 cred 按 `peer-<service>-<sha12>` 生成。
+    #[serde(default)]
+    pub id: Option<String>,
 }
 
 fn default_credentials_listen() -> String {
@@ -1372,6 +1389,29 @@ file = "cred.toml"
         assert_eq!(credentials.listen_addr, "0.0.0.0:3103");
         assert_eq!(credentials.required_roles, vec!["admin".to_string()]);
         assert!(credentials.store_path.is_none());
+    }
+
+    #[test]
+    fn credentials_parse_trust_anchors() {
+        let config = Config::parse_with(
+            r#"
+[credentials]
+file = "cred.toml"
+
+[[credentials.trust_anchors]]
+file = "/certs/public/web-ca.crt.pem"
+hosts = ["hub.example.com"]
+id = "hub-web-ca"
+"#,
+            &EnvDict::new(),
+        )
+        .expect("config");
+        let credentials = config.credentials.expect("credentials");
+        assert_eq!(credentials.trust_anchors.len(), 1);
+        let anchor = &credentials.trust_anchors[0];
+        assert_eq!(anchor.file, PathBuf::from("/certs/public/web-ca.crt.pem"));
+        assert_eq!(anchor.hosts, vec!["hub.example.com"]);
+        assert_eq!(anchor.id.as_deref(), Some("hub-web-ca"));
     }
 
     #[test]

@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [0.11.0-alpha] - 2026-12-21
+
+### 新增：向 cred 导出信任证书
+
+- 新增 `[credentials.trust_anchors]` 配置（`file` / 可选 `hosts` / 可选 `id`）：
+  把本服务的 CA 或证书文件配置给 `wist-cred-peer`，由 cred 通过
+  `GET /api/v1/internal/trust-anchors` 主动拉取（不再依赖人工上传）。
+- 依赖升级：`wist-cred-peer 0.7`（信任证书导出端点与 `TrustAnchorFile`）。
+
 ## [0.10.0-alpha] - 2026-12-21
 
 ### 新增（wist-cred trust bundle / P-384）
