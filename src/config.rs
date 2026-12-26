@@ -119,6 +119,14 @@ pub struct CredentialsConfig {
     /// 向 cred 暴露的信任证书（cred 主动来拉取）：本服务自己的 CA / 证书文件。
     #[serde(default)]
     pub trust_anchors: Vec<TrustAnchorConfig>,
+    /// 安全资源（cred 推送的密文信封）缓存文件；缺省 = `store_path` 同目录的 `secrets.json`。
+    /// 相对路径按 `cred.toml` 所在目录解。
+    #[serde(default)]
+    pub secrets_store_path: Option<PathBuf>,
+    /// 订阅者 X25519 私钥（0600，不存在时自动生成）；缺省 = `store_path` 同目录的 `secret.key`。
+    /// 相对路径按 `cred.toml` 所在目录解。
+    #[serde(default)]
+    pub secrets_key_path: Option<PathBuf>,
 }
 
 /// `[credentials.trust_anchors]`：一个公开给 cred 拉取的证书文件。
@@ -1389,6 +1397,8 @@ file = "cred.toml"
         assert_eq!(credentials.listen_addr, "0.0.0.0:3103");
         assert_eq!(credentials.required_roles, vec!["admin".to_string()]);
         assert!(credentials.store_path.is_none());
+        assert!(credentials.secrets_store_path.is_none());
+        assert!(credentials.secrets_key_path.is_none());
     }
 
     #[test]
@@ -1412,6 +1422,29 @@ id = "hub-web-ca"
         assert_eq!(anchor.file, PathBuf::from("/certs/public/web-ca.crt.pem"));
         assert_eq!(anchor.hosts, vec!["hub.example.com"]);
         assert_eq!(anchor.id.as_deref(), Some("hub-web-ca"));
+    }
+
+    #[test]
+    fn credentials_parse_secret_store_paths() {
+        let config = Config::parse_with(
+            r#"
+[credentials]
+file = "cred.toml"
+secrets_store_path = "state/secrets.json"
+secrets_key_path = "state/secret.key"
+"#,
+            &EnvDict::new(),
+        )
+        .expect("config");
+        let credentials = config.credentials.expect("credentials");
+        assert_eq!(
+            credentials.secrets_store_path,
+            Some(PathBuf::from("state/secrets.json"))
+        );
+        assert_eq!(
+            credentials.secrets_key_path,
+            Some(PathBuf::from("state/secret.key"))
+        );
     }
 
     #[test]

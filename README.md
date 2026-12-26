@@ -262,8 +262,14 @@ listen_addr = "0.0.0.0:3103"
 # store_path = "credentials.json"
 # 进管理面需要的角色（命中一个即可）。
 required_roles = ["admin"]
-# 角色 → 有效期上限（秒）：cred 签多长、这里说了算。
-max_ttl_by_role = { admin = 86400, download = 2592000 }
+# 角色 → 有效期上限（秒）：可选，缺省不设上限（完全按 cred 签发的 expires_at）。
+# 配了会按 issued_at + 上限在验证侧截断，即使 cred 签得更长也会提前失效（多角色取最小）。
+# max_ttl_by_role = { admin = 86400, download = 2592000 }
+# 安全资源（cred 推送的密文信封）：启用后本服务可被 cred 选作订阅者。
+# 缺省 = store_path 同目录的 secrets.json / secret.key（私钥不存在时自动生成，0600）。
+# 相对路径按 cred.toml 所在目录解；secrets.json 非空而 secret.key 缺失会拒绝启动。
+# secrets_store_path = "secrets.json"
+# secrets_key_path = "secret.key"
 
 # 开放面：站点 / 安装脚本。令牌同样来自 cred，这里不存任何令牌。
 [open]
@@ -292,13 +298,18 @@ curl -fsSLk 'https://cred.example.com:4444/enroll/wot_…/join.sh' \
   （落盘在 `store_path` 同目录的 `trust-bundle.json`）；签发方签名支持 Ed25519 与 ECDSA P-384。
 - 启动期就把 TLS 建好：证书缺失 / 链不对**拒绝启动**，不留“只认凭据但 listener 起不来”的半启用状态。
 - 摘要表只落 sha256，不进 PG；撤销后重启不会复活。
+- 安全资源（`wist-cred-peer 0.9`）：启动期按 `secrets_store_path` / `secrets_key_path`
+  装配订阅侧存储（缺省与 `credentials.json` 同目录）；凭据密文信封落盘、解密后明文只在内存，
+  `/healthz` 上报 `secret_public_key` 供 cred 自动登记订阅者公钥。宿主读取用
+  `CredentialRuntime::secret_value(collection, key)`（不落日志、不回显）。
 - `[server] token` 降级为 **break-glass**：只在**管理面**可用（命中打 `warn`），开放面不接受。
 - 状态语义：没带 token → 401 `missing_token`；token 不认识 / 过期 / 撤销 → 401 `invalid_token`；
   认证通过但角色不够 → **403**（`admin_role_required` / `open_role_required`）；
   摘要表读不了 → 500。
 - `/healthz` 的 `credentials` 字段（`enabled` / `audience` / `registered` /
   `trust_bundle_supported` / `root_rotation_supported` / `trust_bundle_revision` /
-  `issuer_keys_generation` / `supported_signature_algorithms`）用来确认推送与信任锚是否真到了；
+  `issuer_keys_generation` / `supported_signature_algorithms` / `secrets_enabled` /
+  `secret_items` / `secret_unreadable` / `secret_kid` / `secret_public_key`）用来确认推送与信任锚是否真到了；
   `registered = 0` 先查 cred 侧的对端登记与收数地址。
 
 ## 安全

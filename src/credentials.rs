@@ -15,6 +15,9 @@
 //! 证书缺失 / 链不对就**拒绝启动**，不会出现「管理面只认凭据、凭据 listener 起不来」的半启用状态。
 //!
 //! 摘要表是验证侧私有状态：不进 PG、不给业务读，换库 / 备份不影响认证。
+//!
+//! 安全资源（`wist-cred-peer 0.9`）：同一个 mTLS listener 还接收 cred 推送的密文信封；
+//! 密文落盘（`secrets.json`）、明文只在内存，启动时用 `secret.key` 重新解密。
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -177,6 +180,42 @@ impl CredentialRuntime {
         self.peer.supported_signature_algorithms()
     }
 
+    /// 是否已开启安全资源订阅（cred 推送的密文信封）。
+    pub fn secrets_enabled(&self) -> bool {
+        self.peer.secrets_enabled()
+    }
+
+    /// 已解密进内存的安全资源条目数。
+    pub fn secret_items(&self) -> usize {
+        self.peer
+            .secret_store()
+            .map(|store| store.item_count())
+            .unwrap_or(0)
+    }
+
+    /// 密文在、但当前私钥解不开的条目数（换过 `secret.key` 时非 0）。
+    pub fn secret_unreadable(&self) -> usize {
+        self.peer
+            .secret_store()
+            .map(|store| store.unreadable_count())
+            .unwrap_or(0)
+    }
+
+    /// 本机订阅者密钥标识（cred 按公钥推导，用来登记公钥）。
+    pub fn secret_kid(&self) -> Option<&str> {
+        self.peer.secret_kid()
+    }
+
+    /// 本机订阅者 X25519 公钥（hex）；cred 心跳读 `/healthz` 的 `secret_public_key` 自动登记。
+    pub fn secret_public_key(&self) -> Option<String> {
+        self.peer.secret_public_key_hex()
+    }
+
+    /// 读取内存里的明文安全资源（业务用；不落日志、不回显）。
+    pub fn secret_value(&self, collection: &str, key: &str) -> Option<wist_cred_peer::SecretValue> {
+        self.peer.secret_value(collection, key)
+    }
+
     /// 测试用：只验 token，不起收数口（没有证书材料）。
     #[cfg(test)]
     pub(crate) fn for_tests(peer: Arc<Peer>, required_roles: Vec<String>) -> Self {
@@ -292,6 +331,7 @@ pub fn build(config: &CredentialsConfig) -> anyhow::Result<CredentialRuntime> {
         .known_roles(cred.verify.roles.clone())
         .require_signature(cred.verify.require_signature);
     peer_config = apply_trust_anchors(peer_config, &config.trust_anchors, base);
+    peer_config = apply_secret_store(peer_config, config, base, &store);
     for (role, seconds) in &config.max_ttl_by_role {
         peer_config = peer_config.max_ttl(role.clone(), *seconds);
     }
@@ -382,6 +422,30 @@ fn apply_trust_anchors(
         peer_config = peer_config.trust_anchor(item);
     }
     peer_config
+}
+
+/// 开启安全资源订阅（`wist-cred` → 本服务）：密文信封落盘，明文只在内存。
+///
+/// 路径缺省落在摘要表同目录（`secrets.json` / `secret.key`）；私钥文件不存在时由 peer
+/// 自动生成（0600）。密文文件非空而私钥缺失时 `Peer::open` 拒绝启动 —— 避免静默换钥
+/// 让旧密文全部解不开。
+fn apply_secret_store(
+    peer_config: PeerConfig,
+    config: &CredentialsConfig,
+    base: &Path,
+    store: &Path,
+) -> PeerConfig {
+    let secrets_store = config
+        .secrets_store_path
+        .as_ref()
+        .map(|path| resolve(base, path))
+        .unwrap_or_else(|| store.with_file_name("secrets.json"));
+    let secrets_key = config
+        .secrets_key_path
+        .as_ref()
+        .map(|path| resolve(base, path))
+        .unwrap_or_else(|| store.with_file_name("secret.key"));
+    peer_config.secret_store(secrets_store, secrets_key)
 }
 
 fn store_path(config: &CredentialsConfig, base: &Path) -> PathBuf {
@@ -706,6 +770,8 @@ pub(crate) mod tests {
                 hosts: vec!["hub.example.com".to_string()],
                 id: Some("hub-web-ca".to_string()),
             }],
+            secrets_store_path: None,
+            secrets_key_path: None,
         };
         let base = config.file.parent().expect("base").to_path_buf();
         let peer_config =
@@ -717,6 +783,63 @@ pub(crate) mod tests {
         assert_eq!(served.anchors[0].id.as_deref(), Some("hub-web-ca"));
         assert_eq!(served.anchors[0].hosts, vec!["hub.example.com"]);
         assert_eq!(served.revision.len(), 64);
+    }
+
+    #[test]
+    fn secret_store_is_wired_to_the_cred_peer() {
+        let dir = temp_dir("secrets");
+        let store = dir.join("credentials.json");
+        let config = crate::config::CredentialsConfig {
+            file: dir.join("cred.toml"),
+            listen_addr: "127.0.0.1:0".to_string(),
+            store_path: None,
+            required_roles: vec!["admin".to_string()],
+            max_ttl_by_role: Default::default(),
+            trust_anchors: Vec::new(),
+            secrets_store_path: None,
+            secrets_key_path: None,
+        };
+        let base = config.file.parent().expect("base").to_path_buf();
+        let peer_config = PeerConfig::new("wist-hub", store.clone()).known_roles(["admin"]);
+        let peer_config = apply_secret_store(peer_config, &config, &base, &store);
+        let peer = Peer::open(peer_config).expect("open peer");
+        assert!(peer.secrets_enabled());
+        assert!(peer.secret_public_key_hex().is_some());
+        assert!(peer.secret_kid().is_some());
+        // 缺省落在摘要表同目录；私钥文件启动期自动生成（0600）。
+        assert!(dir.join("secret.key").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("secret.key"))
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn explicit_secret_store_paths_override_the_defaults() {
+        let dir = temp_dir("secrets-explicit");
+        let store = dir.join("credentials.json");
+        let config = crate::config::CredentialsConfig {
+            file: dir.join("cred.toml"),
+            listen_addr: "127.0.0.1:0".to_string(),
+            store_path: None,
+            required_roles: vec!["admin".to_string()],
+            max_ttl_by_role: Default::default(),
+            trust_anchors: Vec::new(),
+            secrets_store_path: Some(PathBuf::from("state/secrets.json")),
+            secrets_key_path: Some(PathBuf::from("state/secret.key")),
+        };
+        let base = config.file.parent().expect("base").to_path_buf();
+        std::fs::create_dir_all(base.join("state")).expect("state dir");
+        let peer_config = PeerConfig::new("wist-hub", store.clone()).known_roles(["admin"]);
+        let peer_config = apply_secret_store(peer_config, &config, &base, &store);
+        Peer::open(peer_config).expect("open peer");
+        assert!(base.join("state/secret.key").is_file());
+        assert!(!dir.join("secret.key").exists());
     }
 
     #[test]

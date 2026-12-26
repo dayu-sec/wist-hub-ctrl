@@ -217,6 +217,12 @@ async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
             "trust_bundle_revision": runtime.trust_bundle_revision(),
             "issuer_keys_generation": runtime.issuer_keys_generation(),
             "supported_signature_algorithms": runtime.supported_signature_algorithms(),
+            // 安全资源订阅（cred 推送的密文信封）：enabled 后 cred 心跳从这里读公钥登记。
+            "secrets_enabled": runtime.secrets_enabled(),
+            "secret_items": runtime.secret_items(),
+            "secret_unreadable": runtime.secret_unreadable(),
+            "secret_kid": runtime.secret_kid(),
+            "secret_public_key": runtime.secret_public_key(),
         })
     });
     Json(json!({
@@ -3098,6 +3104,11 @@ namespace = "cloud"
             body["credentials"]["supported_signature_algorithms"],
             json!(["ed25519", "ecdsa-p384-sha384"])
         );
+        assert_eq!(body["credentials"]["secrets_enabled"], false);
+        assert_eq!(body["credentials"]["secret_items"], 0);
+        assert_eq!(body["credentials"]["secret_unreadable"], 0);
+        assert!(body["credentials"]["secret_kid"].is_null());
+        assert!(body["credentials"]["secret_public_key"].is_null());
 
         // 存活探针：匿名可访问，且不泄露任何计数。
         let (status, body) = get(&app, "/livez", None).await;

@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## [0.12.0-alpha] - 2026-12-26
+
+### 新增：安全资源订阅（wist-cred-peer 0.9）
+
+- 依赖升级：`wist-cred-peer 0.9`（含 0.8 安全资源订阅 / 0.9 集合定义表接口）、`wist-auth 0.5`。
+- `[credentials]` 新增可选 `secrets_store_path` / `secrets_key_path`：启用后以订阅者身份
+  接收 cred 推送的安全资源密文信封（缺省与 `credentials.json` 同目录的 `secrets.json` /
+  `secret.key`，私钥不存在时自动生成 0600）；密文落盘、明文只在内存，重启重新解密。
+- `/healthz` 的 `credentials` 新增 `secrets_enabled` / `secret_items` / `secret_unreadable` /
+  `secret_kid` / `secret_public_key`，cred 心跳据此自动登记订阅者公钥。
+- 摘要表 / 私钥 / 密文缓存都在 `data/ctrl` 持久目录；`secrets.json` 非空而 `secret.key`
+  缺失时启动失败（避免静默换钥使旧密文全部解不开）。
+- 文档：示例与 README 注明 `max_ttl_by_role` 为可选；缺省不截断 cred 签发的有效期。
+
 ## [0.11.0-alpha] - 2026-12-21
 
 ### 新增：向 cred 导出信任证书

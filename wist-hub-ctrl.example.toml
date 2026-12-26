@@ -34,13 +34,19 @@ token = "${SEC_WIST_HUB_ADMIN_TOKEN}"
 # store_path = "credentials.json"
 # 进管理面需要的角色（命中一个即可）。
 # required_roles = ["admin"]
-# 角色 → 有效期上限（秒）：凭据是 cred 签的，但用多久算有效由本服务决定。
+# 角色 → 有效期上限（秒）：可选（缺省不设上限 = 完全按 cred 签发的 expires_at）。
+# 配了会按 issued_at + 上限在验证侧截断，即使 cred 签得更长也会提前失效（多角色取最小）。
 # max_ttl_by_role = { admin = 86400, download = 2592000 }
 # 向 cred 暴露的信任证书（cred 主动来拉取）：
 # [[credentials.trust_anchors]]
 # file = "/certs/public/web-ca.crt.pem"
 # hosts = ["hub.example.com"]   # 省略则 cred 回落为该认证系统登记的 host
 # id = "hub-web-ca"             # 省略则由 cred 按 peer-<service>-<sha12> 生成
+# 安全资源（cred 推送的密文信封）：启用后本服务可被 cred 选作订阅者。
+# 缺省 = store_path 同目录的 secrets.json / secret.key（私钥不存在时自动生成，0600）。
+# 相对路径按 cred.toml 所在目录解；secrets.json 非空而 secret.key 缺失会拒绝启动。
+# secrets_store_path = "secrets.json"
+# secrets_key_path = "secret.key"
 
 # ── 开放面（站点 / 安装脚本）──────────────────────────────────────────
 # 与管理面**分监听**：管理路由不会出现在这个口上，反之亦然。
